@@ -216,17 +216,12 @@ impl AstNode for ColumnRef {
 impl ColumnRef {
     /// Returns the column name (the last identifier).
     pub fn column(&self) -> Option<SyntaxToken> {
-        // The column is the last IDENT in the chain
-        support::tokens(&self.0, SyntaxKind::IDENT)
-            .chain(support::tokens(&self.0, SyntaxKind::QUOTED_IDENT))
-            .last()
+        self.parts().last()
     }
 
     /// Returns the table name if present (the second-to-last identifier).
     pub fn table(&self) -> Option<SyntaxToken> {
-        let idents: Vec<_> = support::tokens(&self.0, SyntaxKind::IDENT)
-            .chain(support::tokens(&self.0, SyntaxKind::QUOTED_IDENT))
-            .collect();
+        let idents: Vec<_> = self.parts().collect();
 
         if idents.len() >= 2 {
             idents.get(idents.len() - 2).cloned()
@@ -237,9 +232,7 @@ impl ColumnRef {
 
     /// Returns the schema name if present (the third-to-last identifier).
     pub fn schema(&self) -> Option<SyntaxToken> {
-        let idents: Vec<_> = support::tokens(&self.0, SyntaxKind::IDENT)
-            .chain(support::tokens(&self.0, SyntaxKind::QUOTED_IDENT))
-            .collect();
+        let idents: Vec<_> = self.parts().collect();
 
         if idents.len() >= 3 {
             idents.get(idents.len() - 3).cloned()
@@ -250,8 +243,7 @@ impl ColumnRef {
 
     /// Returns all name parts in order.
     pub fn parts(&self) -> impl Iterator<Item = SyntaxToken> {
-        support::tokens(&self.0, SyntaxKind::IDENT)
-            .chain(support::tokens(&self.0, SyntaxKind::QUOTED_IDENT))
+        support::qualified_name_parts(&self.0)
     }
 }
 
@@ -484,8 +476,7 @@ impl AstNode for FuncCall {
 impl FuncCall {
     /// Returns the function name.
     pub fn name(&self) -> Option<SyntaxToken> {
-        support::token(&self.0, SyntaxKind::IDENT)
-            .or_else(|| support::token(&self.0, SyntaxKind::QUOTED_IDENT))
+        support::qualified_name_parts(&self.0).last()
     }
 
     /// Returns the argument list.
@@ -858,6 +849,11 @@ impl BetweenExpr {
         support::nth_child(&self.0, 2)
     }
 
+    /// Returns true when either ordering of the bounds is accepted.
+    pub fn is_symmetric(&self) -> bool {
+        support::token(&self.0, SyntaxKind::SYMMETRIC_KW).is_some()
+    }
+
     /// Returns true if NOT BETWEEN.
     pub fn is_negated(&self) -> bool {
         support::token(&self.0, SyntaxKind::NOT_KW).is_some()
@@ -984,6 +980,23 @@ impl IsExpr {
     /// Returns true if IS NOT.
     pub fn is_negated(&self) -> bool {
         support::token(&self.0, SyntaxKind::NOT_KW).is_some()
+    }
+
+    /// Returns true for an IS JSON predicate, including IS NOT JSON.
+    pub fn is_json(&self) -> bool {
+        support::token(&self.0, SyntaxKind::JSON_KW).is_some()
+    }
+
+    /// Returns true for `IS [NOT] DOCUMENT`, the XML document predicate.
+    pub fn is_document(&self) -> bool {
+        support::tokens(self.syntax(), SyntaxKind::IDENT)
+            .any(|t| t.text().eq_ignore_ascii_case("document"))
+    }
+
+    /// Returns true for `IS [NOT] [NFC | NFD | NFKC | NFKD] NORMALIZED`.
+    pub fn is_normalized(&self) -> bool {
+        support::tokens(self.syntax(), SyntaxKind::IDENT)
+            .any(|t| t.text().eq_ignore_ascii_case("normalized"))
     }
 
     /// Returns true if IS NULL.

@@ -6,65 +6,72 @@
 #![allow(clippy::needless_borrow)]
 
 use banshee_syntax::{Parse, SyntaxKind, SyntaxNode, SyntaxToken};
-use std::collections::HashMap;
 use text_size::TextSize;
 
 use crate::types::CompletionContext;
 
+mod cursor;
+mod jsonpath;
+use cursor::{find_node_at_offset, find_token_at_offset};
+mod projection;
+pub(crate) use jsonpath::JsonPathColumn;
+pub(crate) use projection::LocalRelations;
+pub use projection::{CteInfo, collect_cte_info, find_cte_columns};
+
+#[derive(Default)]
+pub(crate) struct Bindings {
+    pub jsonpath: Option<JsonPathColumn>,
+    pub quoted_argument: bool,
+    pub relations: LocalRelations,
+}
+
 /// Detects the completion context at a given offset in the source.
 pub fn detect_context(parse: &Parse, offset: TextSize) -> CompletionContext {
+    detect_bound_context(parse, offset).0
+}
+
+pub(crate) fn detect_bound_context(
+    parse: &Parse,
+    offset: TextSize,
+) -> (CompletionContext, Bindings) {
     let root = parse.syntax();
 
     // Find the token at or before the offset
     let token = find_token_at_offset(&root, offset);
+    if let Some((context, jsonpath)) = token
+        .as_ref()
+        .and_then(|token| jsonpath::detect(token, offset))
+    {
+        return (
+            context,
+            Bindings {
+                jsonpath,
+                quoted_argument: true,
+                ..Bindings::default()
+            },
+        );
+    }
 
     // Find the node containing the offset
     let node = find_node_at_offset(&root, offset);
 
-    match (token.as_ref(), node.as_ref()) {
+    let context = match (token.as_ref(), node.as_ref()) {
         (Some(token), Some(node)) => detect_context_from_token_and_node(token, node, offset),
         (Some(token), None) => detect_context_from_token(token, offset),
         (None, Some(node)) => detect_context_from_node(node, offset),
         (None, None) => detect_statement_start(&root, offset),
-    }
-}
-
-/// Finds the token at or immediately before the given offset.
-fn find_token_at_offset(root: &SyntaxNode, offset: TextSize) -> Option<SyntaxToken> {
-    // Try to find a token that contains the offset
-    let mut best_token: Option<SyntaxToken> = None;
-    let mut best_non_trivia: Option<SyntaxToken> = None;
-
-    for token in root
-        .descendants_with_tokens()
-        .filter_map(|it| it.into_token())
-    {
-        let range = token.text_range();
-        if range.contains(offset) || range.end() == offset {
-            if token.kind().is_trivia() {
-                return best_non_trivia
-                    .or(best_token)
-                    .or_else(|| Some(token.clone()));
-            }
-            return Some(token.clone());
-        }
-        if range.end() <= offset {
-            best_token = Some(token.clone());
-            if !token.kind().is_trivia() {
-                best_non_trivia = Some(token.clone());
-            }
-        }
-    }
-
-    best_non_trivia.or(best_token)
-}
-
-/// Finds the deepest node containing the offset.
-fn find_node_at_offset(root: &SyntaxNode, offset: TextSize) -> Option<SyntaxNode> {
-    root.descendants()
-        .filter(|n| n.text_range().contains(offset))
-        .last()
-        .cloned()
+    };
+    let relations = match (&context, node.as_ref()) {
+        (CompletionContext::JsonbField { .. }, _) | (_, None) => LocalRelations::default(),
+        (_, Some(node)) => LocalRelations::at(node),
+    };
+    (
+        context,
+        Bindings {
+            relations,
+            ..Bindings::default()
+        },
+    )
 }
 
 /// Detects context using both token and node information.
@@ -82,14 +89,23 @@ fn detect_context_from_token_and_node(
     }
 
     // Check for JSONB access context
-    if is_jsonb_context(token_kind, node) {
-        return detect_jsonb_context(token, node);
+    if let Some(context) = detect_jsonb_context(token, node, offset) {
+        return context;
     }
 
     if matches!(token_kind, SyntaxKind::IDENT | SyntaxKind::QUOTED_IDENT)
         && let Some(ctx) = detect_table_context_from_token(token)
     {
         return ctx;
+    }
+
+    if token_kind == SyntaxKind::DOT
+        && matches!(
+            token.parent().kind(),
+            SyntaxKind::TABLE_REF | SyntaxKind::TABLE_NAME
+        )
+    {
+        return detect_table_name_context(token);
     }
 
     if token_kind == SyntaxKind::DOT
@@ -127,38 +143,62 @@ fn detect_context_from_token_and_node(
     }
 }
 
-/// Checks if we're in a JSONB access context.
-fn is_jsonb_context(token_kind: SyntaxKind, node: &SyntaxNode) -> bool {
-    if token_kind.is_jsonb_operator() {
-        return true;
-    }
-    node.ancestors().any(is_jsonb_expr)
+fn is_key_accessor(kind: SyntaxKind) -> bool {
+    matches!(
+        kind,
+        SyntaxKind::ARROW
+            | SyntaxKind::ARROW_TEXT
+            | SyntaxKind::HASH_ARROW
+            | SyntaxKind::HASH_ARROW_TEXT
+    )
 }
 
-/// Detects JSONB completion context.
-fn detect_jsonb_context(_token: &SyntaxToken, node: &SyntaxNode) -> CompletionContext {
-    let (table, column, path) = extract_jsonb_path_with_table(node);
-    CompletionContext::JsonbField {
-        table,
-        column,
-        path,
+/// Use the current statement's relations, including a FROM after the cursor.
+fn detect_jsonb_context(
+    token: &SyntaxToken,
+    node: &SyntaxNode,
+    offset: TextSize,
+) -> Option<CompletionContext> {
+    // The cursor may already be past the closing JSONPath quote.
+    if token.parent().kind() == SyntaxKind::JSONPATH_CONTENT {
+        return None;
     }
-}
-
-/// Extracts the table, column name and path from a JSONB access expression.
-fn extract_jsonb_path_with_table(node: &SyntaxNode) -> (Option<String>, String, Vec<String>) {
+    // An unclosed string can be an ERROR sibling of the expression. Recover
+    // only when the immediately preceding significant token is a key accessor.
+    let unfinished = if token.kind() == SyntaxKind::ERROR && token.text().starts_with('\'') {
+        std::iter::successors(token.prev_token(), |t| t.prev_token())
+            .find(|t| !t.kind().is_trivia())
+            .filter(|t| is_key_accessor(t.kind()))
+    } else {
+        None
+    };
+    let node = unfinished.map_or(node, |op| op.parent());
     let root = node
         .ancestors()
         .filter(|ancestor| is_jsonb_expr(ancestor))
         .last()
-        .unwrap_or(node);
-
-    let mut table = None;
-    let mut column = None;
-    let mut path = Vec::new();
-    collect_jsonb_chain(root, &mut table, &mut column, &mut path);
-
-    (table, column.unwrap_or_default(), path)
+        .or_else(|| token.kind().is_jsonb_operator().then_some(node))?;
+    let (qualifier, column, mut path) = jsonb_chain_at_cursor(root, offset);
+    if let Some(op) = unfinished {
+        let is_path = matches!(
+            op.kind(),
+            SyntaxKind::HASH_ARROW | SyntaxKind::HASH_ARROW_TEXT
+        );
+        append_accessor(&mut path, token, offset, is_path);
+    } else if is_key_accessor(token.kind()) && path.last().is_none_or(|key| !key.is_empty()) {
+        // With no literal yet, the last completed segment belongs to the parent.
+        path.push(String::new());
+    }
+    let source = projection::jsonb_source(node, qualifier.as_deref(), &column);
+    let (table, column) = match source {
+        Some(source) => (Some(source.table), source.column),
+        None => (None, column),
+    };
+    Some(CompletionContext::JsonbField {
+        table,
+        column,
+        path,
+    })
 }
 
 /// Extracts a qualified column name from a COLUMN_REF node.
@@ -177,8 +217,7 @@ fn extract_qualified_column(node: &SyntaxNode) -> (Option<String>, String) {
         [] => (None, String::new()),
         [col] => (None, col.clone()),
         [tbl, col] => (Some(tbl.clone()), col.clone()),
-        // schema.table.column - return table and column
-        [_schema, tbl, col] => (Some(tbl.clone()), col.clone()),
+        [schema, tbl, col] => (Some(format!("{schema}.{tbl}")), col.clone()),
         _ => (None, parts.last().cloned().unwrap_or_default()),
     }
 }
@@ -218,73 +257,63 @@ fn has_path_operator(node: &SyntaxNode) -> bool {
         })
 }
 
-fn collect_jsonb_chain(
-    node: &SyntaxNode,
-    table: &mut Option<String>,
-    column: &mut Option<String>,
-    path: &mut Vec<String>,
-) {
-    // Base case: column reference - extract table and column
-    if node.kind() == SyntaxKind::COLUMN_REF {
-        if column.is_none() {
-            let (tbl, col) = extract_qualified_column(node);
-            if !col.is_empty() {
-                *table = tbl;
-                *column = Some(col);
+/// Walk just the JSONB operators in source order, regardless of how the
+/// parser grouped them. Only the literal prefix before the cursor belongs to
+/// the current key. Later accessors must not affect its completion.
+fn jsonb_chain_at_cursor(
+    root: &SyntaxNode,
+    offset: TextSize,
+) -> (Option<String>, String, Vec<String>) {
+    let mut base = None;
+    let mut path = Vec::new();
+    let mut pending = vec![(root, false)];
+    while let Some((node, is_path)) = pending.pop() {
+        if node.text_range().start() > offset {
+            break;
+        }
+        if is_jsonb_expr(node) {
+            let mut children = node.children();
+            let Some(lhs) = children.next() else { break };
+            if let Some(rhs) = children.next() {
+                let path_operator =
+                    node.kind() == SyntaxKind::JSONB_PATH_EXPR || has_path_operator(node);
+                pending.push((rhs, path_operator));
             }
+            pending.push((lhs, is_path));
+            continue;
         }
-        return;
-    }
-
-    // Must be a JSONB binary expression
-    if !is_jsonb_expr(node) {
-        return;
-    }
-
-    // Extract left (base) and right (accessor) children
-    let children: Vec<_> = node.children().collect();
-    let (lhs, rhs) = match children.as_slice() {
-        [left, right] => (left, right),
-        _ => return,
-    };
-
-    // Recurse into left side (base expression - either column ref or nested JSONB expr)
-    collect_jsonb_chain(lhs, table, column, path);
-
-    // Check if this is a #> or #>> operator with path array syntax
-    // e.g., resource #> '{name,0,family}'
-    // The parser produces BINARY_EXPR for these operators, not JSONB_PATH_EXPR
-    if node.kind() == SyntaxKind::JSONB_PATH_EXPR || has_path_operator(node) {
-        if let Some(path_segments) = extract_path_array_literal(rhs) {
-            path.extend(path_segments);
+        if base.is_none() && node.kind() == SyntaxKind::COLUMN_REF {
+            base = Some(extract_qualified_column(node));
+            continue;
         }
-        return;
+        if node.kind() != SyntaxKind::LITERAL {
+            break;
+        }
+        let Some(token) = node
+            .children_with_tokens()
+            .filter_map(|c| c.into_token())
+            .find(|t| matches!(t.kind(), SyntaxKind::STRING | SyntaxKind::INTEGER))
+        else {
+            break;
+        };
+        append_accessor(&mut path, token, offset, is_path);
+        if token.text_range().end() >= offset {
+            break;
+        }
     }
 
-    // Right side could be a literal (simple accessor) or another BINARY_EXPR (nested chain)
-    if let Some(key) = extract_accessor_key(rhs) {
-        path.push(key);
-    } else if is_jsonb_expr(rhs) {
-        // Right side is a nested JSONB chain (right-associative tree)
-        // e.g., for `col->'a'->'b'->'c'`, rhs might be `'a'->'b'->'c'`
-        collect_right_chain_keys(rhs, path);
-    }
+    let (table, column) = base.unwrap_or_default();
+    (table, column, path)
 }
 
-/// Extracts path segments from a PostgreSQL text array literal.
-/// e.g., `'{name,0,family}'` -> ["name", "0", "family"]
-/// e.g., `'{name, 0, family}'` -> ["name", "0", "family"] (with spaces)
-fn extract_path_array_literal(node: &SyntaxNode) -> Option<Vec<String>> {
-    // Look for a STRING token in the node (the path array is a string literal)
-    for child in node.descendants_with_tokens() {
-        if let Some(token) = child.as_token()
-            && token.kind() == SyntaxKind::STRING
-        {
-            let text = token.text();
-            return Some(parse_path_array_string(text));
-        }
+fn append_accessor(path: &mut Vec<String>, token: &SyntaxToken, offset: TextSize, is_path: bool) {
+    let length = usize::from(offset).saturating_sub(usize::from(token.text_range().start()));
+    let prefix = crate::complete::safe_slice_to(token.text(), length);
+    if is_path {
+        path.extend(parse_path_array_string(prefix));
+    } else {
+        path.push(prefix.trim_matches('\'').to_string());
     }
-    None
 }
 
 /// Parses a PostgreSQL path array string.
@@ -299,78 +328,8 @@ fn parse_path_array_string(s: &str) -> Vec<String> {
         return Vec::new();
     }
 
-    // Split by comma and trim whitespace
-    s.split(',')
-        .map(|part| part.trim().to_string())
-        .filter(|part| !part.is_empty())
-        .collect()
-}
-
-/// Collects all keys from a right-associative JSONB chain.
-/// For `'a'->'b'->'c'`, this collects ["a", "b", "c"].
-fn collect_right_chain_keys(node: &SyntaxNode, path: &mut Vec<String>) {
-    if !is_jsonb_expr(node) {
-        // Base case: try to extract literal key
-        if let Some(key) = extract_accessor_key(node) {
-            path.push(key);
-        }
-        return;
-    }
-
-    // Extract children
-    let children: Vec<_> = node.children().collect();
-    let (lhs, rhs) = match children.as_slice() {
-        [left, right] => (left, right),
-        _ => return,
-    };
-
-    // Extract key from left side (the current accessor)
-    if let Some(key) = extract_accessor_key(lhs) {
-        path.push(key);
-    }
-
-    // Recurse into right side for remaining keys
-    collect_right_chain_keys(rhs, path);
-}
-
-/// Extracts the accessor key from a JSONB access expression's right-hand side.
-/// Handles both string keys (`'name'`) and integer indexes (`0`).
-fn extract_accessor_key(node: &SyntaxNode) -> Option<String> {
-    match node.kind() {
-        SyntaxKind::LITERAL => {
-            // Try string literal first
-            if let Some(s) = extract_literal_string(node) {
-                return Some(s);
-            }
-            // Try integer literal for array access
-            extract_literal_integer(node)
-        }
-        _ => None,
-    }
-}
-
-/// Extracts an integer value from a LITERAL node (for array index access).
-fn extract_literal_integer(node: &SyntaxNode) -> Option<String> {
-    for child in node.children_with_tokens() {
-        if let Some(token) = child.as_token()
-            && token.kind() == SyntaxKind::INTEGER
-        {
-            return Some(token.text().to_string());
-        }
-    }
-    None
-}
-
-fn extract_literal_string(node: &SyntaxNode) -> Option<String> {
-    for child in node.children_with_tokens() {
-        if let Some(token) = child.as_token()
-            && token.kind() == SyntaxKind::STRING
-        {
-            let text = token.text();
-            return Some(text.trim_matches('\'').to_string());
-        }
-    }
-    None
+    // A trailing comma starts an empty key that the user is completing.
+    s.split(',').map(|part| part.trim().to_string()).collect()
 }
 
 /// Detects function argument context.
@@ -435,20 +394,20 @@ fn detect_table_name_context(token: &SyntaxToken) -> CompletionContext {
 
 /// Finds a schema prefix before the current token.
 fn find_schema_prefix(token: &SyntaxToken) -> Option<String> {
-    // Look for pattern: IDENT DOT <cursor>
-    let mut prev = token.prev_token();
-    while let Some(t) = prev {
-        if t.kind() == SyntaxKind::DOT
-            && let Some(ident) = t.prev_token()
-            && (ident.kind() == SyntaxKind::IDENT || ident.kind() == SyntaxKind::QUOTED_IDENT)
-        {
-            return Some(ident.text().to_string());
-        } else if t.kind() != SyntaxKind::DOT && !t.kind().is_trivia() {
-            break;
-        }
-        prev = t.prev_token();
+    let mut preceding = std::iter::successors(token.prev_token(), |token| token.prev_token())
+        .filter(|token| !token.kind().is_trivia());
+    if token.kind() != SyntaxKind::DOT && preceding.next()?.kind() != SyntaxKind::DOT {
+        return None;
     }
-    None
+    let schema = preceding.next()?;
+    match schema.kind() {
+        SyntaxKind::QUOTED_IDENT => {
+            let name = schema.text().strip_prefix('"')?.strip_suffix('"')?;
+            Some(name.replace("\"\"", "\""))
+        }
+        kind if kind.can_be_identifier() => Some(schema.text().to_ascii_lowercase()),
+        _ => None,
+    }
 }
 
 /// Detects WHERE clause context.
@@ -521,37 +480,26 @@ fn extract_table_name(node: &SyntaxNode) -> Option<String> {
 fn extract_table_ref_parts(node: &SyntaxNode) -> (Option<String>, Option<String>) {
     let mut name = String::new();
     let mut alias = None;
-    let mut saw_name = false;
-    let mut in_alias = false;
-
-    for element in node.children_with_tokens() {
-        if let Some(token) = element.as_token() {
-            match token.kind() {
-                SyntaxKind::IDENT | SyntaxKind::QUOTED_IDENT => {
-                    if in_alias {
-                        alias = Some(token.text().to_string());
-                        break;
-                    }
-                    saw_name = true;
-                    name.push_str(token.text());
+    // Only a dot joins two parts of a relation name. Ignore spacing around
+    // it and stop before a positional alias list such as d(id, doc).
+    for token in node
+        .children_with_tokens()
+        .filter_map(|elem| elem.into_token())
+    {
+        match token.kind() {
+            SyntaxKind::IDENT | SyntaxKind::QUOTED_IDENT => {
+                if !name.is_empty() && !name.ends_with('.') {
+                    alias = Some(token.text().to_owned());
+                    break;
                 }
-                SyntaxKind::DOT if !in_alias => {
-                    saw_name = true;
-                    name.push('.');
-                }
-                SyntaxKind::AS_KW if saw_name => {
-                    in_alias = true;
-                }
-                _ if token.kind().is_trivia() && saw_name => {
-                    in_alias = true;
-                }
-                _ => {}
+                name.push_str(token.text());
             }
+            SyntaxKind::DOT if !name.is_empty() => name.push('.'),
+            SyntaxKind::L_PAREN if !name.is_empty() => break,
+            _ => {}
         }
     }
-
-    let name = if name.is_empty() { None } else { Some(name) };
-    (name, alias)
+    ((!name.is_empty()).then_some(name), alias)
 }
 
 /// Detects ORDER BY context.
@@ -575,7 +523,7 @@ fn detect_column_ref_context(token: &SyntaxToken, node: &SyntaxNode) -> Completi
 /// Finds a table qualifier before the current position.
 fn find_table_qualifier(token: &SyntaxToken, node: &SyntaxNode) -> Option<String> {
     let qualifier = extract_qualifier_before_dot(token)?;
-    Some(resolve_table_alias(node, &qualifier))
+    Some(resolve_table_qualifier(node, &qualifier))
 }
 
 fn extract_qualifier_before_dot(token: &SyntaxToken) -> Option<String> {
@@ -610,22 +558,48 @@ fn extract_qualifier_before_dot(token: &SyntaxToken) -> Option<String> {
     Some(tokens.concat())
 }
 
-fn resolve_table_alias(node: &SyntaxNode, table: &str) -> String {
-    if table.contains('.') {
-        return table.to_string();
-    }
+fn resolve_table_qualifier(node: &SyntaxNode, table: &str) -> String {
+    nearest_statement_scope(node)
+        .and_then(|statement| {
+            let refs = scoped_table_refs(&statement);
+            bound_table(&statement, &refs, Some(table)).and_then(extract_table_name)
+        })
+        .unwrap_or_else(|| table.to_owned())
+}
 
-    let statement = nearest_statement_scope(node);
-
-    let Some(statement) = statement else {
-        return table.to_string();
+/// Only an unambiguous relation in this statement can supply catalog metadata.
+fn bound_table<'a>(
+    statement: &SyntaxNode,
+    refs: &'a [SyntaxNode],
+    qualifier: Option<&str>,
+) -> Option<&'a SyntaxNode> {
+    let Some(qualifier) = qualifier else {
+        return match refs {
+            [only] => Some(only),
+            _ => None,
+        };
     };
-
-    let alias_map = collect_aliases(&statement);
-    alias_map
-        .get(table)
-        .cloned()
-        .unwrap_or_else(|| table.to_string())
+    let (_, target_alias) = extract_statement_target_parts(statement);
+    let mut matches = refs.iter().enumerate().filter_map(|(index, table)| {
+        let (name, alias) = extract_table_ref_parts(table);
+        let name = name?;
+        let target = if index == 0 {
+            target_alias.as_ref()
+        } else {
+            None
+        };
+        let matches = if let Some(alias) = alias.as_ref().or(target) {
+            projection::same_identifier(alias, qualifier)
+        } else {
+            projection::same_identifier(&name, qualifier)
+                || name
+                    .rsplit_once('.')
+                    .is_some_and(|(_, short)| projection::same_identifier(short, qualifier))
+        };
+        matches.then_some(table)
+    });
+    let table = matches.next()?;
+    matches.next().is_none().then_some(table)
 }
 
 fn nearest_statement_scope(node: &SyntaxNode) -> Option<SyntaxNode> {
@@ -640,38 +614,6 @@ fn nearest_statement_scope(node: &SyntaxNode) -> Option<SyntaxNode> {
             )
         })
         .cloned()
-}
-
-fn statement_ancestors(node: &SyntaxNode) -> Vec<SyntaxNode> {
-    node.ancestors()
-        .filter(|n| {
-            matches!(
-                n.kind(),
-                SyntaxKind::SELECT_STMT
-                    | SyntaxKind::UPDATE_STMT
-                    | SyntaxKind::DELETE_STMT
-                    | SyntaxKind::INSERT_STMT
-            )
-        })
-        .cloned()
-        .collect()
-}
-
-fn collect_aliases(statement: &SyntaxNode) -> HashMap<String, String> {
-    let mut map = HashMap::new();
-
-    if let (Some(table_name), Some(alias)) = extract_statement_target_parts(statement) {
-        map.insert(alias, table_name);
-    }
-
-    for table_ref in scoped_table_refs(statement) {
-        let (table_name, alias) = extract_table_ref_parts(&table_ref);
-        if let (Some(alias), Some(table_name)) = (alias, table_name) {
-            map.insert(alias, table_name);
-        }
-    }
-
-    map
 }
 
 fn extract_table_name_tokens(node: &SyntaxNode) -> Option<String> {
@@ -704,14 +646,6 @@ fn find_tables_in_scope(node: &SyntaxNode) -> Vec<String> {
                 && !tables.contains(&name)
             {
                 tables.push(name);
-            }
-        }
-    }
-
-    for statement in statement_ancestors(node) {
-        for child in statement.children() {
-            if child.kind() == SyntaxKind::WITH_CLAUSE {
-                collect_ctes(&child, &mut tables);
             }
         }
     }
@@ -764,6 +698,8 @@ fn direct_clause_table_refs(
                 child
                     .descendants()
                     .filter(|n| n.kind() == SyntaxKind::TABLE_REF)
+                    // Relations inside a derived table belong to its own query.
+                    .filter(|n| nearest_statement_scope(n).as_ref() == Some(statement))
                     .cloned(),
             );
         }
@@ -854,207 +790,6 @@ fn is_target_alias_stop_token(kind: SyntaxKind) -> bool {
     )
 }
 
-/// Collects CTE names from a WITH clause.
-fn collect_ctes(with_clause: &SyntaxNode, tables: &mut Vec<String>) {
-    for cte_info in collect_cte_info(with_clause) {
-        if !tables.contains(&cte_info.name) {
-            tables.push(cte_info.name);
-        }
-    }
-}
-
-/// Information about a Common Table Expression.
-#[derive(Clone, Debug)]
-pub struct CteInfo {
-    /// The CTE name.
-    pub name: String,
-    /// The columns exposed by this CTE (explicit or inferred).
-    pub columns: Vec<String>,
-}
-
-/// Collects detailed CTE information including columns from a WITH clause.
-pub fn collect_cte_info(with_clause: &SyntaxNode) -> Vec<CteInfo> {
-    let mut ctes = Vec::new();
-
-    for child in with_clause.descendants() {
-        if child.kind() == SyntaxKind::CTE
-            && let Some(info) = extract_cte_info(&child)
-        {
-            ctes.push(info);
-        }
-    }
-
-    ctes
-}
-
-/// Extracts CTE name and columns from a CTE node.
-fn extract_cte_info(cte: &SyntaxNode) -> Option<CteInfo> {
-    let mut name = None;
-    let mut explicit_columns = Vec::new();
-    let mut in_column_list = false;
-    let mut found_as = false;
-
-    // Parse the CTE structure: name (col1, col2, ...) AS (SELECT ...)
-    for child in cte.children_with_tokens() {
-        if let Some(token) = child.as_token() {
-            match token.kind() {
-                SyntaxKind::IDENT | SyntaxKind::QUOTED_IDENT => {
-                    if name.is_none() {
-                        // First IDENT is the CTE name
-                        name = Some(token.text().to_string());
-                    } else if in_column_list && !found_as {
-                        // IDENT inside column list
-                        explicit_columns.push(token.text().to_string());
-                    }
-                }
-                SyntaxKind::L_PAREN if name.is_some() && !found_as => {
-                    in_column_list = true;
-                }
-                SyntaxKind::R_PAREN if in_column_list && !found_as => {
-                    in_column_list = false;
-                }
-                SyntaxKind::AS_KW => {
-                    found_as = true;
-                    in_column_list = false;
-                }
-                _ => {}
-            }
-        } else if let Some(node) = child.as_node()
-            && found_as
-            && explicit_columns.is_empty()
-        {
-            explicit_columns = infer_cte_output_columns(&node);
-        }
-    }
-
-    name.map(|n| CteInfo {
-        name: n,
-        columns: explicit_columns,
-    })
-}
-
-fn infer_cte_output_columns(statement: &SyntaxNode) -> Vec<String> {
-    match statement.kind() {
-        SyntaxKind::SELECT_STMT => extract_select_output_columns(statement),
-        SyntaxKind::INSERT_STMT | SyntaxKind::UPDATE_STMT | SyntaxKind::DELETE_STMT => {
-            extract_returning_output_columns(statement)
-        }
-        _ => Vec::new(),
-    }
-}
-
-/// Extracts output column names from a SELECT statement.
-fn extract_select_output_columns(select: &SyntaxNode) -> Vec<String> {
-    let item_list = select
-        .children()
-        .find(|c| c.kind() == SyntaxKind::SELECT_ITEM_LIST)
-        .or_else(|| {
-            select
-                .children()
-                .find(|c| c.kind() == SyntaxKind::SELECT_CLAUSE)
-                .and_then(|clause| {
-                    clause
-                        .children()
-                        .find(|child| child.kind() == SyntaxKind::SELECT_ITEM_LIST)
-                })
-        });
-
-    let Some(item_list) = item_list else {
-        return Vec::new();
-    };
-
-    item_list
-        .children()
-        .filter(|item| item.kind() == SyntaxKind::SELECT_ITEM)
-        .filter_map(extract_select_item_name)
-        .collect()
-}
-
-fn extract_returning_output_columns(statement: &SyntaxNode) -> Vec<String> {
-    let Some(returning_clause) = statement
-        .children()
-        .find(|c| c.kind() == SyntaxKind::RETURNING_CLAUSE)
-    else {
-        return Vec::new();
-    };
-
-    let direct_items: Vec<_> = returning_clause
-        .children()
-        .filter(|child| child.kind() == SyntaxKind::SELECT_ITEM)
-        .filter_map(extract_select_item_name)
-        .collect();
-
-    if !direct_items.is_empty() {
-        return direct_items;
-    }
-
-    returning_clause
-        .children()
-        .filter_map(extract_select_item_name)
-        .collect()
-}
-
-/// Extracts the output name from a SELECT item.
-/// Returns the alias if present, otherwise the column name.
-fn extract_select_item_name(item: &SyntaxNode) -> Option<String> {
-    // Check for explicit alias: expr AS name
-    for child in item.children() {
-        if child.kind() == SyntaxKind::ALIAS {
-            for token in child.children_with_tokens().filter_map(|c| c.into_token()) {
-                if token.kind() == SyntaxKind::IDENT || token.kind() == SyntaxKind::QUOTED_IDENT {
-                    return Some(token.text().to_string());
-                }
-            }
-        }
-    }
-
-    // No alias - try to extract column name from expression
-    // Look for COLUMN_REF first
-    for child in item.descendants() {
-        if child.kind() == SyntaxKind::COLUMN_REF {
-            // Return the last IDENT (column name, not table qualifier)
-            let mut last_ident = None;
-            for token in child.children_with_tokens().filter_map(|c| c.into_token()) {
-                if token.kind() == SyntaxKind::IDENT || token.kind() == SyntaxKind::QUOTED_IDENT {
-                    last_ident = Some(token.text().to_string());
-                }
-            }
-            if last_ident.is_some() {
-                return last_ident;
-            }
-        }
-    }
-
-    // Fallback: look for any IDENT in the item
-    for token in item
-        .descendants_with_tokens()
-        .filter_map(|c| c.into_token())
-    {
-        if matches!(token.kind(), SyntaxKind::IDENT | SyntaxKind::QUOTED_IDENT) {
-            return Some(token.text().to_string());
-        }
-    }
-
-    None
-}
-
-/// Finds CTE columns for a given CTE name in scope.
-pub fn find_cte_columns(node: &SyntaxNode, cte_name: &str) -> Vec<String> {
-    for statement in statement_ancestors(node) {
-        for child in statement.children() {
-            if child.kind() == SyntaxKind::WITH_CLAUSE {
-                for cte_info in collect_cte_info(&child) {
-                    if cte_info.name == cte_name {
-                        return cte_info.columns;
-                    }
-                }
-            }
-        }
-    }
-
-    Vec::new()
-}
-
 /// Finds CTE columns for the statement scope at the given offset.
 pub fn find_cte_columns_at_offset(parse: &Parse, offset: TextSize, cte_name: &str) -> Vec<String> {
     let root = parse.syntax();
@@ -1104,10 +839,21 @@ fn detect_from_token(token: &SyntaxToken, offset: TextSize) -> CompletionContext
     }
 
     match kind {
-        SyntaxKind::SELECT_KW => CompletionContext::SelectColumn { tables: Vec::new() },
-        SyntaxKind::FROM_KW => CompletionContext::TableName { schema: None },
+        SyntaxKind::SELECT_KW => CompletionContext::SelectColumn {
+            tables: find_tables_in_scope(token.parent()),
+        },
+        SyntaxKind::FROM_KW | SyntaxKind::UPDATE_KW | SyntaxKind::INTO_KW => {
+            CompletionContext::TableName { schema: None }
+        }
+        // `UPDATE t SET |` assigns columns of the target table
+        SyntaxKind::SET_KW => CompletionContext::ColumnRef {
+            table: None,
+            tables: find_tables_in_scope(token.parent()),
+        },
         SyntaxKind::WHERE_KW | SyntaxKind::AND_KW | SyntaxKind::OR_KW => {
-            CompletionContext::WhereCondition { tables: Vec::new() }
+            CompletionContext::WhereCondition {
+                tables: find_tables_in_scope(token.parent()),
+            }
         }
         SyntaxKind::JOIN_KW
         | SyntaxKind::LEFT_KW

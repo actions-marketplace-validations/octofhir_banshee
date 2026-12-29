@@ -16,6 +16,10 @@ const CORPUS: &[&str] = &[
     "SELECT * FROM a LEFT JOIN b ON a.id = b.a_id",
     "SELECT * FROM a NATURAL JOIN b",
     "SELECT * FROM a CROSS JOIN b",
+    "SELECT * FROM generate_series(1, 3) AS g(n)",
+    "SELECT t.a FROM jsonb_to_recordset('[]'::jsonb) AS t(a int, b text)",
+    "SELECT * FROM json_to_record('{}') AS (a integer, b varchar(10), c numeric(10, 2))",
+    "SELECT * FROM dblink('x', 'select 1') t(a int)",
     "SELECT DISTINCT city FROM users",
     "SELECT DISTINCT ON (city) city, name FROM users ORDER BY city, name",
     "SELECT count(*), sum(amount) FROM orders GROUP BY status HAVING count(*) > 1",
@@ -53,6 +57,7 @@ const CORPUS: &[&str] = &[
     "SELECT ARRAY[1, 2, 3]::int[] FROM t",
     // --- AT TIME ZONE / COLLATE ---
     "SELECT ts AT TIME ZONE 'UTC' FROM t",
+    "SELECT ts AT /* session */ LoCaL AS wall_time FROM t WHERE ts AT LOCAL > now()",
     "SELECT name COLLATE \"C\" FROM t ORDER BY name COLLATE \"C\"",
     // --- arrays / subscript / slice ---
     "SELECT arr[1], arr[1:3], arr[:2], arr[2:] FROM t",
@@ -235,6 +240,196 @@ fn oracle_corpus_matches_postgres() {
 }
 
 #[test]
+fn oracle_agrees_on_numeric_literals_operators_and_unicode_escapes() {
+    for sql in [
+        "SELECT 1., .5, 1_000, 1.2_3e+4_5, 0x_FF, 0o17, 0b10_10;",
+        "SELECT embedding <-> $1, embedding <=> $1, embedding <#> $1 FROM docs;",
+        "SELECT a OPERATOR(pg_catalog.+) b FROM t ORDER BY a USING OPERATOR(pg_catalog.<);",
+        "SELECT operator, a operator FROM t;",
+        "SELECT @ -1, 2*-1, 3 + /* note */ 4;",
+        "SELECT U&'d!0061t' UESCAPE '!';",
+        "SELECT U&'d!0061t' UESCAPE E'!';",
+        "SELECT U&\"d!0061t\" UESCAPE '!' FROM t;",
+    ] {
+        assert!(pg_accepts(sql), "PostgreSQL rejected {sql}");
+        let parse = banshee_parser::parse(sql);
+        assert!(parse.errors().is_empty(), "{sql}: {:?}", parse.errors());
+    }
+    for sql in [
+        "SELECT 1e+;",
+        "SELECT 1e;",
+        "SELECT 123abc;",
+        "SELECT 1__0;",
+        "SELECT 1._2;",
+        "SELECT 0b102;",
+        "SELECT 0x_;",
+        "SELECT $name;",
+        "SELECT $2147483648;",
+        "SELECT a OPERATOR(pg_catalog.) b;",
+        "SELECT U&'test' UESCAPE 'a';",
+    ] {
+        assert!(!pg_accepts(sql), "PostgreSQL accepted {sql}");
+        assert!(
+            !banshee_parser::parse(sql).errors().is_empty(),
+            "Banshee accepted {sql}"
+        );
+    }
+}
+
+#[test]
+fn oracle_rejects_missing_select_items_and_statement_separators() {
+    for sql in [
+        "SELECT ,;",
+        "SELECT a, FROM t;",
+        "SELECT a,,b;",
+        "SELECT a,",
+        "SELECT a +, b;",
+        "SELECT a, -;",
+        "SELECT NOT;",
+        "SELECT 1 SELECT 2;",
+        "SELECT 1\nUPDATE t SET i = 1;",
+        "CREATE FUNCTION f() RETURNS int LANGUAGE SQL BEGIN ATOMIC SELECT 1 END;",
+        "CREATE FUNCTION f() RETURNS int LANGUAGE SQL BEGIN ATOMIC SELECT 1; END SELECT 2;",
+    ] {
+        assert!(!pg_accepts(sql), "PostgreSQL accepted {sql}");
+        assert!(
+            !banshee_parser::parse(sql).errors().is_empty(),
+            "Banshee accepted {sql}"
+        );
+    }
+
+    for sql in [
+        "SELECT FROM t;",
+        "SELECT;",
+        "SELECT a FROM t; SELECT b FROM t",
+    ] {
+        assert!(pg_accepts(sql), "PostgreSQL rejected {sql}");
+        assert!(
+            banshee_parser::parse(sql).errors().is_empty(),
+            "Banshee rejected {sql}"
+        );
+    }
+}
+
+#[test]
+fn oracle_agrees_on_required_clause_expressions() {
+    for sql in [
+        "SELECT * FROM t WHERE;",
+        "SELECT 1 ORDER BY;",
+        "SELECT 1 LIMIT;",
+        "SELECT 1 OFFSET;",
+        "SELECT 1 GROUP BY;",
+        "SELECT 1 HAVING;",
+        "SELECT * FROM t JOIN u ON;",
+        "SELECT DISTINCT ON () id FROM t;",
+        "SELECT x IN ();",
+        "SELECT x NOT IN ();",
+        "SELECT x = ANY();",
+        "SELECT x AT LOCAL 'UTC';",
+        "SELECT x AT LOCAL AT TIME ZONE;",
+        "SELECT * FROM t WHERE x AT LOCAL AT;",
+        "SELECT CASE WHEN THEN 1 END;",
+        "UPDATE t SET a =;",
+        "DELETE FROM t WHERE;",
+        "INSERT INTO t VALUES ();",
+        "VALUES (1,);",
+    ] {
+        assert!(!pg_accepts(sql), "PostgreSQL accepted {sql}");
+        assert!(
+            !banshee_parser::parse(sql).errors().is_empty(),
+            "Banshee accepted {sql}"
+        );
+    }
+
+    for sql in [
+        "SELECT FROM t WHERE x IN (1) ORDER BY x LIMIT ALL;",
+        "SELECT x AT LOCAL AT;",
+        "SELECT 1 GROUP BY ();",
+        "INSERT INTO t DEFAULT VALUES;",
+        "UPDATE t SET a = DEFAULT WHERE CURRENT OF c;",
+        "DELETE FROM t WHERE CURRENT OF c;",
+    ] {
+        assert!(pg_accepts(sql), "PostgreSQL rejected {sql}");
+        let parsed = banshee_parser::parse(sql);
+        assert!(parsed.errors().is_empty(), "{sql}: {:?}", parsed.errors());
+    }
+}
+
+#[test]
+fn expressions_bind_with_postgres_precedence() {
+    use banshee_syntax::SyntaxKind::{
+        AT_TIME_ZONE_EXPR, BETWEEN_EXPR, BINARY_EXPR, COLUMN_REF, IN_EXPR, IS_EXPR, SELECT_ITEM,
+        UNARY_EXPR,
+    };
+
+    for (expression, outer, left) in [
+        ("-2 ^ 2", BINARY_EXPR, UNARY_EXPR),
+        ("data -> 'obj' ->> 'key'", BINARY_EXPR, BINARY_EXPR),
+        ("a + b BETWEEN 1 AND 2", BETWEEN_EXPR, BINARY_EXPR),
+        ("a + b IS NULL", IS_EXPR, BINARY_EXPR),
+        ("a + b NOT IN (1, 2)", IN_EXPR, BINARY_EXPR),
+        ("a || b + c", BINARY_EXPR, COLUMN_REF),
+        ("a AT TIME ZONE b || c", BINARY_EXPR, AT_TIME_ZONE_EXPR),
+        ("a AT LOCAL + b", BINARY_EXPR, AT_TIME_ZONE_EXPR),
+        ("a AT LOCAL IS NULL", IS_EXPR, AT_TIME_ZONE_EXPR),
+        (
+            "a AT LOCAL AT TIME ZONE b",
+            AT_TIME_ZONE_EXPR,
+            AT_TIME_ZONE_EXPR,
+        ),
+        (
+            "a AT TIME ZONE b AT LOCAL",
+            AT_TIME_ZONE_EXPR,
+            AT_TIME_ZONE_EXPR,
+        ),
+        ("data @? '$.name'::jsonpath", BINARY_EXPR, COLUMN_REF),
+    ] {
+        let sql = format!("SELECT {expression}");
+        assert!(pg_accepts(&sql), "{sql}");
+        let parsed = banshee_parser::parse(&sql);
+        assert!(parsed.errors().is_empty(), "{sql}: {:?}", parsed.errors());
+        let root = parsed.syntax();
+        let expr = root
+            .descendants()
+            .find(|node| node.kind() == SELECT_ITEM)
+            .and_then(|item| item.children().next())
+            .expect("SELECT expression");
+        assert_eq!(expr.kind(), outer, "{sql}");
+        assert_eq!(
+            expr.children().next().map(|node| node.kind()),
+            Some(left),
+            "{sql}"
+        );
+    }
+}
+
+#[test]
+fn oracle_accepts_sql_routine_bodies_as_part_of_one_statement() {
+    use banshee_syntax::SyntaxKind;
+
+    for sql in [
+        "CREATE FUNCTION f() RETURNS int LANGUAGE SQL BEGIN ATOMIC SELECT 1; SELECT 2; END;",
+        "CREATE FUNCTION f() RETURNS int LANGUAGE SQL BEGIN ATOMIC RETURN 1; END;",
+        "CREATE PROCEDURE p() LANGUAGE SQL BEGIN ATOMIC INSERT INTO t VALUES (1); END;",
+    ] {
+        assert!(pg_accepts(sql), "PostgreSQL rejected {sql}");
+        let parse = banshee_parser::parse(sql);
+        assert!(parse.errors().is_empty(), "{sql}: {:?}", parse.errors());
+        let tree = parse.syntax();
+        let statements: Vec<_> = tree.children().collect();
+        let [routine] = statements.as_slice() else {
+            panic!("expected one routine for {sql}");
+        };
+        assert_eq!(routine.kind(), SyntaxKind::CREATE_FUNCTION_STMT);
+        assert!(
+            routine
+                .children()
+                .any(|node| node.kind() == SyntaxKind::SQL_ROUTINE_BODY)
+        );
+    }
+}
+
+#[test]
 fn oracle_ddl_corpus_matches_postgres() {
     check_corpus(DDL_CORPUS);
 }
@@ -307,4 +502,290 @@ fn oracle_valid_fixtures_match_postgres() {
         "PG-valid fixtures produced banshee errors:\n{}",
         mismatches.join("\n")
     );
+}
+
+#[test]
+fn oracle_json_predicates() {
+    for not in ["", "NOT "] {
+        for kind in ["", " VALUE", " ARRAY", " OBJECT", " SCALAR"] {
+            for keys in [
+                "",
+                " WITH UNIQUE",
+                " WITH UNIQUE KEYS",
+                " WITHOUT UNIQUE",
+                " WITHOUT UNIQUE KEYS",
+            ] {
+                let sql =
+                    format!("SELECT * FROM docs WHERE payload IS {not}JSON{kind}{keys} AND active");
+                assert!(pg_accepts(&sql), "PostgreSQL rejected {sql}");
+                let parsed = banshee_parser::parse(&sql);
+                assert!(parsed.errors().is_empty(), "{sql}: {:?}", parsed.errors());
+            }
+        }
+    }
+
+    for tail in [
+        "WITH",
+        "WITHOUT KEYS",
+        "ARRAY OBJECT",
+        "UNIQUE KEYS",
+        "WITH UNIQUE KEY",
+        "WITH UNIQUE KEYS WITHOUT UNIQUE",
+    ] {
+        let sql = format!("SELECT * FROM docs WHERE payload IS JSON {tail}");
+        assert!(!pg_accepts(&sql), "PostgreSQL accepted {sql}");
+        assert!(
+            !banshee_parser::parse(&sql).errors().is_empty(),
+            "Banshee accepted {sql}"
+        );
+    }
+}
+
+#[test]
+fn json_predicate_preserves_contextual_names_and_aliases() {
+    use banshee_syntax::ast::{AstNode, IsExpr};
+
+    let sql = "SELECT object IS NOT jSoN /* kind */ ObJeCt WITH UNIQUE KeYs AS valid, scalar IS NULL, value, keys FROM docs";
+    assert!(pg_accepts(sql));
+    let parsed = banshee_parser::parse(sql);
+    assert!(parsed.errors().is_empty(), "{:?}", parsed.errors());
+    let root = parsed.syntax();
+    assert_eq!(root.to_string(), sql);
+    let mut tests = root
+        .descendants()
+        .filter_map(|node| IsExpr::cast(node.clone()));
+    let json = tests.next().unwrap();
+    assert!(json.is_json() && json.is_negated());
+    assert_eq!(
+        json.syntax().to_string().trim(),
+        "object IS NOT jSoN /* kind */ ObJeCt WITH UNIQUE KeYs"
+    );
+    let null = tests.next().unwrap();
+    assert!(!null.is_json() && null.is_null());
+    assert!(tests.next().is_none());
+}
+
+#[test]
+fn oracle_between_modifiers() {
+    use banshee_syntax::ast::{AstNode, BetweenExpr};
+    for negation in ["", "NOT "] {
+        for mode in ["", "SYMMETRIC ", "ASYMMETRIC "] {
+            let sql = format!(
+                "SELECT * FROM t WHERE x {negation}BETWEEN {mode}hi + 1 AND lo - 2 AND active"
+            );
+            assert!(pg_accepts(&sql));
+            let parsed = banshee_parser::parse(&sql);
+            assert!(parsed.errors().is_empty(), "{sql}: {:?}", parsed.errors());
+            let between = parsed
+                .syntax()
+                .descendants()
+                .find_map(|n| BetweenExpr::cast(n.clone()))
+                .unwrap();
+            assert_eq!(between.is_symmetric(), mode == "SYMMETRIC ");
+            assert_eq!(between.is_negated(), !negation.is_empty());
+            assert_eq!(
+                between.syntax().to_string().trim(),
+                format!("x {negation}BETWEEN {mode}hi + 1 AND lo - 2")
+            );
+        }
+    }
+    for tail in [
+        "SYMMETRIC 2 AND",
+        "ASYMMETRIC AND 3",
+        "SYMMETRIC ASYMMETRIC 1 AND 2",
+    ] {
+        let sql = format!("SELECT * FROM t WHERE x BETWEEN {tail}");
+        assert!(!pg_accepts(&sql));
+        assert!(!banshee_parser::parse(&sql).errors().is_empty(), "{sql}");
+    }
+}
+
+#[test]
+fn oracle_normalization_and_document_tests() {
+    use banshee_syntax::ast::{AstNode, IsExpr};
+    for negation in ["", "NOT "] {
+        for predicate in [
+            "NORMALIZED",
+            "NFC NORMALIZED",
+            "nFd /* form */ NoRmAlIzEd",
+            "NFKC NORMALIZED",
+            "NFKD NORMALIZED",
+            "DOCUMENT",
+        ] {
+            let test = format!("document IS {negation}{predicate}");
+            let sql =
+                format!("SELECT {test} AS ok, nfc, normalized FROM docs WHERE {test} AND active");
+            assert!(pg_accepts(&sql), "{sql}");
+            let parsed = banshee_parser::parse(&sql);
+            assert!(parsed.errors().is_empty(), "{sql}: {:?}", parsed.errors());
+            let root = parsed.syntax();
+            assert_eq!(root.to_string(), sql);
+            let tests = root
+                .descendants()
+                .filter_map(|node| IsExpr::cast(node.clone()))
+                .collect::<Vec<_>>();
+            assert_eq!(tests.len(), 2);
+            for node in tests {
+                assert_eq!(node.is_negated(), !negation.is_empty());
+                assert_eq!(node.is_document(), predicate == "DOCUMENT");
+                assert_eq!(node.is_normalized(), predicate != "DOCUMENT");
+                assert_eq!(node.syntax().to_string().trim(), test);
+            }
+        }
+    }
+    for tail in [
+        "NFC",
+        "NOT NFKD",
+        "NFD DOCUMENT",
+        "NFCX NORMALIZED",
+        "\"NFC\" NORMALIZED",
+    ] {
+        let sql = format!("SELECT * FROM docs WHERE document IS {tail}");
+        assert!(!pg_accepts(&sql), "{sql}");
+        assert!(!banshee_parser::parse(&sql).errors().is_empty(), "{sql}");
+    }
+}
+
+#[test]
+fn oracle_typed_literals_with_modifiers() {
+    use banshee_syntax::SyntaxKind;
+    for literal in [
+        "timestamp(3) with time zone '2025-01-01 00:00+01'",
+        "time(0) without time zone '01:20'",
+        "timestamp(6) '2025-01-01'",
+        "interval(2) '1.23 seconds'",
+        "numeric(10, 2) '12.35'",
+        "decimal(5, -2) '100'",
+        "varchar(8) 'example'",
+        "character varying(10) 'test'",
+        "bit varying(4) '1010'",
+        "float(24) '0.5'",
+        "timestamptz(3) '2025-01-01 00:00+01'",
+    ] {
+        let sql = format!("SELECT {literal} AS sample FROM t");
+        assert!(pg_accepts(&sql), "{sql}");
+        let parsed = banshee_parser::parse(&sql);
+        assert!(parsed.errors().is_empty(), "{sql}: {:?}", parsed.errors());
+        let root = parsed.syntax();
+        assert_eq!(root.to_string(), sql);
+        let cast = root
+            .descendants()
+            .find(|node| node.kind() == SyntaxKind::CAST_EXPR)
+            .unwrap();
+        assert_eq!(cast.to_string().trim(), literal);
+    }
+}
+
+#[test]
+fn typed_literal_lookahead_preserves_function_calls_and_rejects_bad_modifiers() {
+    use banshee_syntax::SyntaxKind;
+    let sql = "SELECT f(3), f(2, -1), f(1) + 1 FROM t";
+    assert!(pg_accepts(sql));
+    let parsed = banshee_parser::parse(sql);
+    assert!(parsed.errors().is_empty());
+    assert_eq!(
+        parsed
+            .syntax()
+            .descendants()
+            .filter(|node| node.kind() == SyntaxKind::FUNC_CALL)
+            .count(),
+        3
+    );
+    for sql in [
+        "SELECT timestamp(3, 2) '2024-01-01'",
+        "SELECT numeric(8,) '12'",
+        "SELECT time(3) without zone '01:20'",
+        "SELECT varchar(2, 3) 'a'",
+    ] {
+        assert!(!pg_accepts(sql), "{sql}");
+        assert!(!banshee_parser::parse(sql).errors().is_empty(), "{sql}");
+    }
+}
+
+#[test]
+fn oracle_quantified_operators() {
+    use banshee_syntax::SyntaxKind::{ALL_EXPR, ANY_EXPR};
+    for op in [
+        "LIKE",
+        "ILIKE",
+        "NOT LIKE",
+        "NOT ILIKE",
+        "~",
+        "!~*",
+        "@>",
+        "OPERATOR(pg_catalog.~)",
+        "+",
+        "||",
+        "=",
+    ] {
+        for (quantifier, kind) in [("ANY", ANY_EXPR), ("SOME", ANY_EXPR), ("ALL", ALL_EXPR)] {
+            for rhs in ["ARRAY['foo', 'bar']", "SELECT pattern FROM patterns"] {
+                let expr = format!("value {op} {quantifier} ({rhs})");
+                let sql = format!("SELECT * FROM docs WHERE {expr} AND active");
+                assert!(pg_accepts(&sql), "{sql}");
+                let parsed = banshee_parser::parse(&sql);
+                assert!(parsed.errors().is_empty(), "{sql}: {:?}", parsed.errors());
+                let root = parsed.syntax();
+                assert_eq!(root.to_string(), sql);
+                let test = root.descendants().find(|node| node.kind() == kind).unwrap();
+                assert_eq!(test.to_string().trim(), expr);
+            }
+        }
+    }
+    for tail in [
+        "LIKE ANY ()",
+        "NOT ILIKE ALL",
+        "LIKE ANY (patterns) ESCAPE '!'",
+        "SIMILAR TO ANY (patterns)",
+        "AND ANY (flags)",
+        "~ SOME ()",
+    ] {
+        let sql = format!("SELECT * FROM docs WHERE value {tail}");
+        assert!(!pg_accepts(&sql), "{sql}");
+        assert!(!banshee_parser::parse(&sql).errors().is_empty(), "{sql}");
+    }
+}
+
+#[test]
+fn oracle_string_function_forms() {
+    let mut mismatches = Vec::new();
+    for call in [
+        "position('x' in name)",
+        "position(prefix || suffix in lower(name))",
+        "position('x' in (name || suffix))",
+        "substring()",
+        "overlay()",
+        "position((a in (1, 2))::text in name)",
+        "substring(name for 3)",
+        "substring(name for 1 + n from 2)",
+        "substring(name from 2 for 3)",
+        "substring(name, 2, 3)",
+        "trim(name, 'x')",
+        "trim(both 'x' from name)",
+        "overlay(name, 'x', 1, 2)",
+        "overlay(name placing 'x' from 1 for 2)",
+    ] {
+        let sql = format!("SELECT {call} FROM people");
+        assert!(pg_accepts(&sql), "{sql}");
+        let parsed = banshee_parser::parse(&sql);
+        assert_eq!(parsed.syntax().to_string(), sql);
+        if !parsed.errors().is_empty() {
+            mismatches.push(call);
+        }
+    }
+    assert!(mismatches.is_empty(), "{mismatches:?}");
+    for call in [
+        "position('x' in)",
+        "position(in name)",
+        "substring(name for)",
+        "substring(name for 3 from)",
+        "substring(name from 2 for)",
+        "trim(name,)",
+        "overlay(name, 'x',)",
+        "overlay(name placing 'x' from)",
+    ] {
+        let sql = format!("SELECT {call}");
+        assert!(!pg_accepts(&sql), "{sql}");
+        assert!(!banshee_parser::parse(&sql).errors().is_empty(), "{sql}");
+    }
 }

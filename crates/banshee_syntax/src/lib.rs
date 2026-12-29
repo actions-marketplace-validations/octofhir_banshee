@@ -1,12 +1,14 @@
 //! Shared syntax types for the Banshee SQL stack.
 //!
 //! This crate defines syntax kinds, tokens, and the `Parse` container that
-//! wraps a CST plus parse errors.
+//! wraps a CST plus parse errors. `SourceIndex` maps byte offsets to positions
+//! in the original text independently of parsing.
 //!
 //! # Stability
 //!
 //! Pre-1.0. The intended public surface is the crate-root re-exports
-//! (`Parse`, `ParseError`, `SyntaxKind`, `SyntaxNode`, `SyntaxToken`, `Token`)
+//! (`Parse`, `ParseError`, `SourceIndex`, `SourcePosition`, `SyntaxKind`,
+//! `SyntaxNode`, `SyntaxToken`, `Token`)
 //! and the `ast` module. Anything else reachable may change without a semver
 //! bump.
 //!
@@ -19,8 +21,10 @@
 //! ```
 
 pub mod ast;
+mod source_index;
 mod syntax_kind;
 
+pub use source_index::{SourceIndex, SourcePosition};
 pub use syntax_kind::{SyntaxKind, is_postgres_keyword, keyword_from_str};
 
 use cstree::{
@@ -33,6 +37,24 @@ use text_size::{TextRange, TextSize};
 
 pub type SyntaxNode = ResolvedNode<SyntaxKind>;
 pub type SyntaxToken = ResolvedToken<SyntaxKind>;
+
+/// Returns the payload of an inline lint directive in a SQL comment.
+/// An empty payload denotes a bare `noqa`.
+pub fn noqa_payload(comment: &str) -> Option<&str> {
+    let inner = if let Some(rest) = comment.strip_prefix("/*") {
+        rest.strip_suffix("*/")?
+    } else if comment.starts_with("--") {
+        comment.rsplit("--").next()?
+    } else {
+        return None;
+    };
+    let rest = inner.trim().strip_prefix("noqa")?.trim();
+    if rest.is_empty() {
+        return Some("");
+    }
+    let payload = rest.strip_prefix(':')?.trim();
+    (!payload.is_empty()).then_some(payload)
+}
 
 /// A node-or-token element of the syntax tree (re-exported for consumers that
 /// walk `descendants_with_tokens` without depending on `cstree` directly).

@@ -16,6 +16,7 @@ pub fn format_expression(node: &SyntaxNode, printer: &mut Printer) {
         SyntaxKind::PAREN_EXPR => format_paren_expr(node, printer),
         SyntaxKind::FUNC_CALL => format_func_call(node, printer),
         SyntaxKind::CASE_EXPR => format_case_expr(node, printer),
+        SyntaxKind::TYPE_NAME => format_type_name(node, printer),
         SyntaxKind::CAST_EXPR => format_cast_expr(node, printer),
         SyntaxKind::BETWEEN_EXPR => format_between_expr(node, printer),
         SyntaxKind::IN_EXPR => format_in_expr(node, printer),
@@ -29,9 +30,10 @@ pub fn format_expression(node: &SyntaxNode, printer: &mut Printer) {
         SyntaxKind::COALESCE_EXPR => format_coalesce(node, printer),
         SyntaxKind::NULLIF_EXPR => format_nullif(node, printer),
         SyntaxKind::GREATEST_EXPR | SyntaxKind::LEAST_EXPR => format_greatest_least(node, printer),
-        SyntaxKind::COLUMN_REF | SyntaxKind::QUALIFIED_NAME => format_column_ref(node, printer),
+        SyntaxKind::COLUMN_REF | SyntaxKind::QUALIFIED_NAME | SyntaxKind::STAR_EXPR => {
+            format_column_ref(node, printer)
+        }
         SyntaxKind::LITERAL => format_literal(node, printer),
-        SyntaxKind::STAR_EXPR => printer.write("*"),
         SyntaxKind::OVER_CLAUSE => format_over_clause(node, printer),
         _ => format_children(node, printer),
     }
@@ -323,6 +325,31 @@ fn format_case_else(node: &SyntaxNode, printer: &mut Printer) {
 
 /// Formats a CAST expression.
 fn format_cast_expr(node: &SyntaxNode, printer: &mut Printer) {
+    // Typed literal: `type 'string'` (the type name comes first).
+    if node
+        .children()
+        .next()
+        .is_some_and(|first| first.kind() == SyntaxKind::TYPE_NAME)
+    {
+        let mut first = true;
+        for element in node.children_with_tokens() {
+            match element {
+                cstree::util::NodeOrToken::Node(child) => {
+                    if !first {
+                        printer.space();
+                    }
+                    format_expression(&child, printer);
+                    first = false;
+                }
+                cstree::util::NodeOrToken::Token(token) if !token.kind().is_trivia() => {
+                    printer.space();
+                    printer.write_keyword(token.text());
+                }
+                cstree::util::NodeOrToken::Token(_) => {}
+            }
+        }
+        return;
+    }
     // Check for PostgreSQL :: cast syntax
     let mut is_double_colon = false;
     for element in node.children_with_tokens() {
@@ -391,19 +418,17 @@ fn format_cast_expr(node: &SyntaxNode, printer: &mut Printer) {
 
 /// Formats a BETWEEN expression.
 fn format_between_expr(node: &SyntaxNode, printer: &mut Printer) {
-    let children: Vec<_> = node.children().collect();
-    if children.len() >= 3 {
-        format_expression(&children[0], printer);
-        printer.space();
-        printer.write_keyword("BETWEEN");
-        printer.space();
-        format_expression(&children[1], printer);
-        printer.space();
-        printer.write_keyword("AND");
-        printer.space();
-        format_expression(&children[2], printer);
-    } else {
-        format_children(node, printer);
+    // Print the original keywords, including NOT and an explicit bound order.
+    for element in node.children_with_tokens() {
+        match element {
+            cstree::util::NodeOrToken::Node(child) => format_expression(child, printer),
+            cstree::util::NodeOrToken::Token(token) if token.kind().is_keyword() => {
+                printer.space();
+                printer.write_keyword(token.text());
+                printer.space();
+            }
+            cstree::util::NodeOrToken::Token(token) => format_token(token, printer),
+        }
     }
 }
 
@@ -485,11 +510,15 @@ fn format_subquery(node: &SyntaxNode, printer: &mut Printer) {
     printer.newline();
     printer.indent();
 
-    for child in node.children() {
-        if child.kind() == SyntaxKind::SELECT_STMT {
-            super::statements::format_select(&child, printer);
-        } else {
-            format_expression(&child, printer);
+    if node.kind() == SyntaxKind::SELECT_STMT {
+        super::statements::format_select(node, printer);
+    } else {
+        for child in node.children() {
+            if child.kind() == SyntaxKind::SELECT_STMT {
+                super::statements::format_select(child, printer);
+            } else {
+                format_expression(child, printer);
+            }
         }
     }
 
@@ -501,6 +530,11 @@ fn format_subquery(node: &SyntaxNode, printer: &mut Printer) {
 /// Formats an array expression.
 fn format_array_expr(node: &SyntaxNode, printer: &mut Printer) {
     printer.write_keyword("ARRAY");
+    if let Some(query) = find_child(node, SyntaxKind::SELECT_STMT) {
+        format_subquery(&query, printer);
+        return;
+    }
+
     printer.write("[");
 
     let mut first = true;
@@ -537,8 +571,7 @@ fn format_jsonb_access(node: &SyntaxNode, printer: &mut Printer) {
                 format_expression(&child, printer);
             }
             cstree::util::NodeOrToken::Token(token) => {
-                // No spaces around JSONB operators
-                printer.write(token.text());
+                format_token(token, printer);
             }
         }
     }
@@ -653,12 +686,40 @@ fn format_literal(node: &SyntaxNode, printer: &mut Printer) {
     for element in node.children_with_tokens() {
         if let cstree::util::NodeOrToken::Token(token) = element {
             let kind = token.kind();
-            // Skip whitespace/newlines - we control spacing
-            if kind == SyntaxKind::WHITESPACE || kind == SyntaxKind::NEWLINE {
-                continue;
+            if kind.is_trivia() {
+                format_token(token, printer);
+            } else {
+                printer.write_verbatim(token.text());
             }
-            // Preserve literals exactly
-            printer.write(token.text());
+        }
+    }
+}
+
+/// Formats a type name: its words separated by single spaces
+/// (`timestamp with time zone`, `double precision`, `numeric(10, 2)`).
+fn format_type_name(node: &SyntaxNode, printer: &mut Printer) {
+    let mut after_word = false;
+    for element in node.children_with_tokens() {
+        match element {
+            cstree::util::NodeOrToken::Node(child) => {
+                format_expression(&child, printer);
+                after_word = false;
+            }
+            cstree::util::NodeOrToken::Token(token) if token.kind().is_trivia() => {}
+            cstree::util::NodeOrToken::Token(token) => {
+                let kind = token.kind();
+                let word = kind.is_keyword()
+                    || matches!(kind, SyntaxKind::IDENT | SyntaxKind::QUOTED_IDENT);
+                if word && after_word {
+                    printer.space();
+                }
+                if kind.is_keyword() {
+                    printer.write_keyword(token.text());
+                } else {
+                    format_token(&token, printer);
+                }
+                after_word = word || kind == SyntaxKind::R_PAREN;
+            }
         }
     }
 }

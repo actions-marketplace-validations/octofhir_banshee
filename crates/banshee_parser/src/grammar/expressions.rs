@@ -1,18 +1,30 @@
 use crate::parser::{CompletedMarker, ParseContext, Parser};
 use banshee_syntax::SyntaxKind;
 
-use super::select::{at_ident, at_query_start, expect_ident};
+use super::select::{at_ident, at_ident_text, at_query_start, expect_ident, order_by_item};
 use super::{CASE_RECOVERY, EXPR_LIST_RECOVERY, PAREN_RECOVERY, SUBQUERY_RECOVERY};
 
 pub fn expr(p: &mut Parser<'_>) -> Option<CompletedMarker> {
     expr_bp(p, 0)
 }
 
-fn expr_bp(p: &mut Parser<'_>, min_bp: u8) -> Option<CompletedMarker> {
-    let mut lhs = lhs(p)?;
+/// Parses an expression in a position where the grammar requires one.
+pub(super) fn required_expr(p: &mut Parser<'_>) {
+    require_expr_bp(p, 0);
+}
 
+fn expr_bp(p: &mut Parser<'_>, min_bp: u8) -> Option<CompletedMarker> {
+    let first = lhs(p)?;
+    Some(expr_tail(p, first, min_bp))
+}
+
+fn expr_tail(p: &mut Parser<'_>, mut lhs: CompletedMarker, min_bp: u8) -> CompletedMarker {
     loop {
+        lhs = postfix(p, lhs, min_bp);
         let op = p.current();
+        if op == SyntaxKind::OPERATOR_KW && p.nth(1) != SyntaxKind::L_PAREN {
+            break;
+        }
         let (l_bp, r_bp) = match infix_binding_power(op) {
             Some((l, r)) => (l, r),
             None => break,
@@ -28,62 +40,56 @@ fn expr_bp(p: &mut Parser<'_>, min_bp: u8) -> Option<CompletedMarker> {
         // Check for JSONPath operators @? and @@
         let is_jsonpath_op = op == SyntaxKind::AT_QUESTION || op == SyntaxKind::AT_AT;
 
-        // Check for comparison operators that might be followed by ANY/ALL/SOME
-        let is_comparison = matches!(
-            op,
-            SyntaxKind::EQ
-                | SyntaxKind::NE
-                | SyntaxKind::LT
-                | SyntaxKind::LE
-                | SyntaxKind::GT
-                | SyntaxKind::GE
-        );
-
-        p.bump(); // operator
+        if op == SyntaxKind::OPERATOR_KW {
+            operator_reference(p);
+        } else {
+            p.bump();
+        }
 
         // For JSONPath operators, if the RHS is a string literal, mark it specially
         let has_rhs = if is_jsonpath_op && p.at(SyntaxKind::STRING) {
             let jm = p.start();
-            p.bump(); // consume the string
-            jm.complete(p, SyntaxKind::JSONPATH_LITERAL);
+            p.bump();
+            let path = jm.complete(p, SyntaxKind::JSONPATH_LITERAL);
+            expr_tail(p, path, r_bp);
             true
-        } else if is_comparison
-            && (p.at(SyntaxKind::ANY_KW) || p.at(SyntaxKind::ALL_KW) || p.at(SyntaxKind::SOME_KW))
+        } else if !matches!(op, SyntaxKind::AND_KW | SyntaxKind::OR_KW)
+            && let Some(kind) = quantified_rhs(p)
         {
-            // expr op ANY/ALL/SOME (array_or_subquery)
-            let quantifier = p.current();
-            p.bump(); // ANY/ALL/SOME
-            p.expect(SyntaxKind::L_PAREN);
-
-            // Can be an array expression or subquery
-            if at_query_start(p) {
-                p.push_context(ParseContext::Subquery);
-                parse_subquery_with_recovery(p);
-                p.pop_context();
-            } else {
-                expr(p);
-            }
-            p.expect_recover(SyntaxKind::R_PAREN, PAREN_RECOVERY);
-
-            // Complete with appropriate node type
-            let node_kind = if quantifier == SyntaxKind::ALL_KW {
-                SyntaxKind::ALL_EXPR
-            } else {
-                SyntaxKind::ANY_EXPR // ANY and SOME are synonyms
-            };
-            lhs = m.complete(p, node_kind);
-            continue; // Skip the normal completion below
+            lhs = m.complete(p, kind);
+            continue;
         } else {
             expr_bp(p, r_bp).is_some()
         };
         lhs = m.complete(p, SyntaxKind::BINARY_EXPR);
 
         if !has_rhs {
+            p.error("expected expression after binary operator");
             break;
         }
     }
 
-    Some(lhs)
+    lhs
+}
+
+// ANY, ALL and SOME take either a subquery or a single array expression.
+fn quantified_rhs(p: &mut Parser<'_>) -> Option<SyntaxKind> {
+    let kind = match p.current() {
+        SyntaxKind::ANY_KW | SyntaxKind::SOME_KW => SyntaxKind::ANY_EXPR,
+        SyntaxKind::ALL_KW => SyntaxKind::ALL_EXPR,
+        _ => return None,
+    };
+    p.bump();
+    p.expect(SyntaxKind::L_PAREN);
+    if at_query_start(p) {
+        p.push_context(ParseContext::Subquery);
+        parse_subquery_with_recovery(p);
+        p.pop_context();
+    } else {
+        required_expr(p);
+    }
+    p.expect_recover(SyntaxKind::R_PAREN, PAREN_RECOVERY);
+    Some(kind)
 }
 
 fn lhs(p: &mut Parser<'_>) -> Option<CompletedMarker> {
@@ -94,13 +100,31 @@ fn lhs(p: &mut Parser<'_>) -> Option<CompletedMarker> {
             p.bump();
             // NOT binds looser than comparison but tighter than AND/OR, so
             // `NOT a = b` parses as `NOT (a = b)`.
-            expr_bp(p, NOT_BP);
+            if expr_bp(p, NOT_BP).is_none() {
+                p.error("expected expression after NOT");
+            }
             m.complete(p, SyntaxKind::UNARY_EXPR)
         }
         SyntaxKind::MINUS | SyntaxKind::PLUS => {
             let m = p.start();
             p.bump();
-            expr_bp(p, PREFIX_BP);
+            if expr_bp(p, PREFIX_BP).is_none() {
+                p.error("expected expression after unary operator");
+            }
+            m.complete(p, SyntaxKind::UNARY_EXPR)
+        }
+        kind @ (SyntaxKind::OPERATOR_KW | SyntaxKind::GENERIC_OP | SyntaxKind::TILDE)
+            if kind != SyntaxKind::OPERATOR_KW || p.nth(1) == SyntaxKind::L_PAREN =>
+        {
+            let m = p.start();
+            if p.at(SyntaxKind::OPERATOR_KW) {
+                operator_reference(p);
+            } else {
+                p.bump();
+            }
+            if expr_bp(p, GENERIC_OP_BP + 1).is_none() {
+                p.error("expected expression after prefix operator");
+            }
             m.complete(p, SyntaxKind::UNARY_EXPR)
         }
 
@@ -160,6 +184,15 @@ fn lhs(p: &mut Parser<'_>) -> Option<CompletedMarker> {
             p.bump();
             m.complete(p, SyntaxKind::PARAM_REF)
         }
+        SyntaxKind::QUESTION if p.question_mark_parameters => {
+            let m = p.start();
+            p.bump();
+            m.complete(p, SyntaxKind::PARAM_REF)
+        }
+
+        // Typed literal: `DATE '2024-01-01'`, `timestamp with time zone '…'`,
+        // `INTERVAL '1' DAY`, `int4 '7'` (a cast of the string to the type).
+        _ if starts_typed_literal(p) => typed_literal(p),
 
         // Identifier (column ref or function call)
         // Also handle aggregate/function keywords that can be used as function names
@@ -188,11 +221,154 @@ fn lhs(p: &mut Parser<'_>) -> Option<CompletedMarker> {
         _ => return None,
     };
 
-    Some(postfix(p, cm))
+    Some(cm)
 }
 
-fn postfix(p: &mut Parser<'_>, mut lhs: CompletedMarker) -> CompletedMarker {
+/// Whether a typed literal starts here: a type name directly followed by a
+/// string constant.
+fn starts_typed_literal(p: &Parser<'_>) -> bool {
+    let first = p.current();
+    let names_a_type = matches!(
+        first,
+        SyntaxKind::IDENT
+            | SyntaxKind::INTEGER_KW
+            | SyntaxKind::INT_KW
+            | SyntaxKind::SMALLINT_KW
+            | SyntaxKind::BIGINT_KW
+            | SyntaxKind::REAL_KW
+            | SyntaxKind::FLOAT_KW
+            | SyntaxKind::DOUBLE_KW
+            | SyntaxKind::DECIMAL_KW
+            | SyntaxKind::NUMERIC_KW
+            | SyntaxKind::BOOLEAN_KW
+            | SyntaxKind::TEXT_KW
+            | SyntaxKind::VARCHAR_KW
+            | SyntaxKind::CHAR_KW
+            | SyntaxKind::CHARACTER_KW
+            | SyntaxKind::BIT_KW
+            | SyntaxKind::DATE_KW
+            | SyntaxKind::TIME_KW
+            | SyntaxKind::TIMESTAMP_KW
+            | SyntaxKind::TIMESTAMPTZ_KW
+            | SyntaxKind::INTERVAL_KW
+            | SyntaxKind::JSON_KW
+            | SyntaxKind::JSONB_KW
+    );
+    if !names_a_type {
+        return false;
+    }
+    let mut next = match (first, p.nth(1)) {
+        (_, SyntaxKind::STRING) => return true,
+        (SyntaxKind::DOUBLE_KW, SyntaxKind::PRECISION_KW) => return p.nth(2) == SyntaxKind::STRING,
+        (
+            SyntaxKind::CHARACTER_KW | SyntaxKind::CHAR_KW | SyntaxKind::BIT_KW,
+            SyntaxKind::VARYING_KW,
+        ) => 2,
+        (_, SyntaxKind::L_PAREN) => 1,
+        (
+            SyntaxKind::TIME_KW | SyntaxKind::TIMESTAMP_KW,
+            SyntaxKind::WITH_KW | SyntaxKind::WITHOUT_KW,
+        ) => 1,
+        _ => return false,
+    };
+
+    // Bounded lookahead keeps function calls on the ordinary expression path.
+    if p.nth(next) == SyntaxKind::L_PAREN {
+        if !matches!(
+            first,
+            SyntaxKind::TIME_KW
+                | SyntaxKind::TIMESTAMP_KW
+                | SyntaxKind::TIMESTAMPTZ_KW
+                | SyntaxKind::INTERVAL_KW
+                | SyntaxKind::DECIMAL_KW
+                | SyntaxKind::NUMERIC_KW
+                | SyntaxKind::FLOAT_KW
+                | SyntaxKind::CHARACTER_KW
+                | SyntaxKind::CHAR_KW
+                | SyntaxKind::VARCHAR_KW
+                | SyntaxKind::BIT_KW
+                | SyntaxKind::IDENT
+        ) || p.nth(next + 1) != SyntaxKind::INTEGER
+        {
+            return false;
+        }
+        next += 2;
+        if matches!(
+            first,
+            SyntaxKind::NUMERIC_KW | SyntaxKind::DECIMAL_KW | SyntaxKind::IDENT
+        ) && p.nth(next) == SyntaxKind::COMMA
+        {
+            next += 1;
+            if matches!(p.nth(next), SyntaxKind::PLUS | SyntaxKind::MINUS) {
+                next += 1;
+            }
+            if p.nth(next) != SyntaxKind::INTEGER {
+                return false;
+            }
+            next += 1;
+        }
+        if p.nth(next) != SyntaxKind::R_PAREN {
+            return false;
+        }
+        next += 1;
+    }
+    if matches!(first, SyntaxKind::TIME_KW | SyntaxKind::TIMESTAMP_KW)
+        && matches!(p.nth(next), SyntaxKind::WITH_KW | SyntaxKind::WITHOUT_KW)
+    {
+        if p.nth(next + 1) != SyntaxKind::TIME_KW || p.nth(next + 2) != SyntaxKind::ZONE_KW {
+            return false;
+        }
+        next += 3;
+    }
+    p.nth(next) == SyntaxKind::STRING
+}
+
+/// `type 'string'` as a cast of the string to the type; an interval may
+/// name its fields after the string (`INTERVAL '1' DAY TO HOUR`).
+fn typed_literal(p: &mut Parser<'_>) -> CompletedMarker {
+    let is_interval = p.at(SyntaxKind::INTERVAL_KW);
+    let m = p.start();
+    type_name(p, "of a typed literal");
+    let literal = p.start();
+    p.bump();
+    literal.complete(p, SyntaxKind::LITERAL);
+    if is_interval {
+        const FIELDS: [&str; 6] = ["year", "month", "day", "hour", "minute", "second"];
+        loop {
+            let text = p.nth_text(0).to_ascii_lowercase();
+            if p.at(SyntaxKind::TO_KW)
+                || (p.at(SyntaxKind::IDENT) && FIELDS.contains(&text.as_str()))
+            {
+                p.bump();
+            } else {
+                break;
+            }
+        }
+    }
+    m.complete(p, SyntaxKind::CAST_EXPR)
+}
+
+fn postfix(p: &mut Parser<'_>, mut lhs: CompletedMarker, min_bp: u8) -> CompletedMarker {
     loop {
+        let kind = if p.at(SyntaxKind::NOT_KW) {
+            p.nth(1)
+        } else {
+            p.current()
+        };
+        let bp = match kind {
+            SyntaxKind::IS_KW | SyntaxKind::ISNULL_KW | SyntaxKind::NOTNULL_KW => IS_BP,
+            SyntaxKind::BETWEEN_KW
+            | SyntaxKind::IN_KW
+            | SyntaxKind::LIKE_KW
+            | SyntaxKind::ILIKE_KW
+            | SyntaxKind::SIMILAR_KW => PREDICATE_BP,
+            SyntaxKind::AT_KW => AT_BP,
+            SyntaxKind::COLLATE_KW => COLLATE_BP,
+            _ => u8::MAX,
+        };
+        if bp < min_bp {
+            return lhs;
+        }
         lhs = match p.current() {
             // Type cast: expr::type
             SyntaxKind::DOUBLE_COLON => {
@@ -253,9 +429,19 @@ fn postfix(p: &mut Parser<'_>, mut lhs: CompletedMarker) -> CompletedMarker {
                     SyntaxKind::DISTINCT_KW => {
                         p.bump();
                         p.expect(SyntaxKind::FROM_KW);
-                        expr(p);
+                        require_expr_bp(p, IS_BP + 1);
                     }
-                    _ => p.error("expected NULL, TRUE, FALSE, UNKNOWN, or DISTINCT after IS"),
+                    SyntaxKind::JSON_KW => json_predicate(p),
+                    _ if at_ident_text(p, "document") || at_ident_text(p, "normalized") => p.bump(),
+                    _ if ["nfc", "nfd", "nfkc", "nfkd"].iter().any(|form| at_ident_text(p, form)) => {
+                        p.bump();
+                        if at_ident_text(p, "normalized") {
+                            p.bump();
+                        } else {
+                            p.error("expected NORMALIZED after Unicode normalization form");
+                        }
+                    }
+                    _ => p.error("expected NULL, TRUE, FALSE, UNKNOWN, DISTINCT, JSON, DOCUMENT, or [form] NORMALIZED after IS"),
                 }
                 m.complete(p, SyntaxKind::IS_EXPR)
             }
@@ -272,9 +458,9 @@ fn postfix(p: &mut Parser<'_>, mut lhs: CompletedMarker) -> CompletedMarker {
                     p.pop_context();
                 } else {
                     // expression list
-                    expr(p);
+                    required_expr(p);
                     while p.eat(SyntaxKind::COMMA) {
-                        expr(p);
+                        required_expr(p);
                     }
                 }
                 p.expect_recover(SyntaxKind::R_PAREN, PAREN_RECOVERY);
@@ -293,59 +479,46 @@ fn postfix(p: &mut Parser<'_>, mut lhs: CompletedMarker) -> CompletedMarker {
                     parse_subquery_with_recovery(p);
                     p.pop_context();
                 } else {
-                    expr(p);
+                    required_expr(p);
                     while p.eat(SyntaxKind::COMMA) {
-                        expr(p);
+                        required_expr(p);
                     }
                 }
                 p.expect_recover(SyntaxKind::R_PAREN, PAREN_RECOVERY);
                 m.complete(p, SyntaxKind::IN_EXPR)
             }
 
-            // BETWEEN expr AND expr
-            SyntaxKind::BETWEEN_KW => {
+            // [NOT] BETWEEN [ASYMMETRIC | SYMMETRIC] low AND high
+            _ if kind == SyntaxKind::BETWEEN_KW => {
                 let m = lhs.precede(p);
-                p.bump();
-                expr_bp(p, BETWEEN_BP);
-                p.expect(SyntaxKind::AND_KW);
-                expr_bp(p, BETWEEN_BP);
-                m.complete(p, SyntaxKind::BETWEEN_EXPR)
-            }
-
-            // NOT BETWEEN
-            SyntaxKind::NOT_KW if p.nth(1) == SyntaxKind::BETWEEN_KW => {
-                let m = lhs.precede(p);
-                p.bump(); // NOT
+                p.eat(SyntaxKind::NOT_KW);
                 p.bump(); // BETWEEN
-                expr_bp(p, BETWEEN_BP);
+                if matches!(
+                    p.current(),
+                    SyntaxKind::SYMMETRIC_KW | SyntaxKind::ASYMMETRIC_KW
+                ) {
+                    p.bump();
+                }
+                require_expr_bp(p, PREDICATE_BP + 1);
                 p.expect(SyntaxKind::AND_KW);
-                expr_bp(p, BETWEEN_BP);
+                require_expr_bp(p, PREDICATE_BP + 1);
                 m.complete(p, SyntaxKind::BETWEEN_EXPR)
             }
 
-            // LIKE / ILIKE
-            SyntaxKind::LIKE_KW | SyntaxKind::ILIKE_KW => {
+            // [NOT] LIKE / ILIKE
+            _ if matches!(kind, SyntaxKind::LIKE_KW | SyntaxKind::ILIKE_KW) => {
                 let m = lhs.precede(p);
+                p.eat(SyntaxKind::NOT_KW);
                 p.bump();
-                expr_bp(p, LIKE_BP);
-                if p.eat(SyntaxKind::ESCAPE_KW) {
-                    expr_bp(p, LIKE_BP);
+                if let Some(kind) = quantified_rhs(p) {
+                    m.complete(p, kind)
+                } else {
+                    require_expr_bp(p, PREDICATE_BP + 1);
+                    if p.eat(SyntaxKind::ESCAPE_KW) {
+                        require_expr_bp(p, PREDICATE_BP + 1);
+                    }
+                    m.complete(p, SyntaxKind::LIKE_EXPR)
                 }
-                m.complete(p, SyntaxKind::LIKE_EXPR)
-            }
-
-            // NOT LIKE / NOT ILIKE
-            SyntaxKind::NOT_KW
-                if p.nth(1) == SyntaxKind::LIKE_KW || p.nth(1) == SyntaxKind::ILIKE_KW =>
-            {
-                let m = lhs.precede(p);
-                p.bump(); // NOT
-                p.bump(); // LIKE/ILIKE
-                expr_bp(p, LIKE_BP);
-                if p.eat(SyntaxKind::ESCAPE_KW) {
-                    expr_bp(p, LIKE_BP);
-                }
-                m.complete(p, SyntaxKind::LIKE_EXPR)
             }
 
             // SIMILAR TO / NOT SIMILAR TO
@@ -353,9 +526,9 @@ fn postfix(p: &mut Parser<'_>, mut lhs: CompletedMarker) -> CompletedMarker {
                 let m = lhs.precede(p);
                 p.bump(); // SIMILAR
                 p.bump(); // TO
-                expr_bp(p, LIKE_BP);
+                require_expr_bp(p, PREDICATE_BP + 1);
                 if p.eat(SyntaxKind::ESCAPE_KW) {
-                    expr_bp(p, LIKE_BP);
+                    require_expr_bp(p, PREDICATE_BP + 1);
                 }
                 m.complete(p, SyntaxKind::LIKE_EXPR)
             }
@@ -366,11 +539,19 @@ fn postfix(p: &mut Parser<'_>, mut lhs: CompletedMarker) -> CompletedMarker {
                 p.bump(); // NOT
                 p.bump(); // SIMILAR
                 p.bump(); // TO
-                expr_bp(p, LIKE_BP);
+                require_expr_bp(p, PREDICATE_BP + 1);
                 if p.eat(SyntaxKind::ESCAPE_KW) {
-                    expr_bp(p, LIKE_BP);
+                    require_expr_bp(p, PREDICATE_BP + 1);
                 }
                 m.complete(p, SyntaxKind::LIKE_EXPR)
+            }
+
+            // AT LOCAL has the same precedence as AT TIME ZONE, with no RHS.
+            SyntaxKind::AT_KW if p.nth(1) == SyntaxKind::LOCAL_KW => {
+                let m = lhs.precede(p);
+                p.bump(); // AT
+                p.bump(); // LOCAL
+                m.complete(p, SyntaxKind::AT_TIME_ZONE_EXPR)
             }
 
             // expr AT TIME ZONE zone
@@ -381,7 +562,7 @@ fn postfix(p: &mut Parser<'_>, mut lhs: CompletedMarker) -> CompletedMarker {
                 p.bump(); // AT
                 p.bump(); // TIME
                 p.bump(); // ZONE
-                expr_bp(p, BETWEEN_BP);
+                require_expr_bp(p, AT_BP + 1);
                 m.complete(p, SyntaxKind::AT_TIME_ZONE_EXPR)
             }
 
@@ -535,14 +716,28 @@ fn order_by_in_aggregate(p: &mut Parser<'_>) {
     }
 }
 
-fn order_by_item(p: &mut Parser<'_>) {
-    let m = p.start();
-    expr(p);
-    let _ = p.eat(SyntaxKind::ASC_KW) || p.eat(SyntaxKind::DESC_KW);
-    if p.eat(SyntaxKind::NULLS_KW) {
-        let _ = p.eat(SyntaxKind::FIRST_KW) || p.eat(SyntaxKind::LAST_KW);
+pub(super) fn operator_reference(p: &mut Parser<'_>) {
+    let qualified = p.eat(SyntaxKind::OPERATOR_KW);
+    if qualified {
+        p.expect(SyntaxKind::L_PAREN);
+        while p.nth(1) == SyntaxKind::DOT && p.current().can_be_identifier() {
+            p.bump();
+            p.bump();
+        }
     }
-    m.complete(p, SyntaxKind::ORDER_BY_ITEM);
+    let text = p.nth_text(0);
+    if p.current() != SyntaxKind::ERROR
+        && text != "=>"
+        && !text.is_empty()
+        && text.bytes().all(|ch| b"+-*/<>=~!@#%^&|`?".contains(&ch))
+    {
+        p.bump();
+    } else {
+        p.error("expected operator symbol");
+    }
+    if qualified {
+        p.expect(SyntaxKind::R_PAREN);
+    }
 }
 
 fn over_clause(p: &mut Parser<'_>) {
@@ -726,18 +921,16 @@ fn case_expr(p: &mut Parser<'_>) -> CompletedMarker {
     while p.at(SyntaxKind::WHEN_KW) {
         let wm = p.start();
         p.bump(); // WHEN
-        expr(p);
+        required_expr(p);
         p.expect_recover(SyntaxKind::THEN_KW, CASE_RECOVERY);
-        if !p.at_set(CASE_RECOVERY) || p.at(SyntaxKind::WHEN_KW) || p.at(SyntaxKind::ELSE_KW) {
-            expr(p);
-        }
+        required_expr(p);
         wm.complete(p, SyntaxKind::CASE_WHEN);
     }
 
     // Parse optional ELSE clause
     if p.eat(SyntaxKind::ELSE_KW) {
         let em = p.start();
-        expr(p);
+        required_expr(p);
         em.complete(p, SyntaxKind::CASE_ELSE);
     }
 
@@ -837,27 +1030,38 @@ fn position_expr(p: &mut Parser<'_>) -> CompletedMarker {
     let m = p.start();
     p.bump(); // POSITION
     p.expect_recover(SyntaxKind::L_PAREN, PAREN_RECOVERY);
-    expr(p);
+    // Leave the separator IN for POSITION, even before a parenthesized haystack.
+    require_expr_bp(p, PREDICATE_BP + 1);
     p.expect(SyntaxKind::IN_KW);
-    expr(p);
+    required_expr(p);
     p.expect_recover(SyntaxKind::R_PAREN, PAREN_RECOVERY);
     m.complete(p, SyntaxKind::FUNC_CALL)
+}
+
+fn remaining_string_args(p: &mut Parser<'_>) {
+    while p.eat(SyntaxKind::COMMA) {
+        required_expr(p);
+    }
 }
 
 fn substring_expr(p: &mut Parser<'_>) -> CompletedMarker {
     let m = p.start();
     p.bump(); // SUBSTRING
     p.expect_recover(SyntaxKind::L_PAREN, PAREN_RECOVERY);
-    expr(p);
-    if p.eat(SyntaxKind::FROM_KW) {
-        expr(p);
-        if p.eat(SyntaxKind::FOR_KW) {
-            expr(p);
-        }
-    } else if p.eat(SyntaxKind::COMMA) {
-        expr(p);
-        if p.eat(SyntaxKind::COMMA) {
-            expr(p);
+    if !p.at(SyntaxKind::R_PAREN) {
+        required_expr(p);
+        if p.eat(SyntaxKind::FROM_KW) {
+            required_expr(p);
+            if p.eat(SyntaxKind::FOR_KW) {
+                required_expr(p);
+            }
+        } else if p.eat(SyntaxKind::FOR_KW) {
+            required_expr(p);
+            if p.eat(SyntaxKind::FROM_KW) {
+                required_expr(p);
+            }
+        } else {
+            remaining_string_args(p);
         }
     }
     p.expect_recover(SyntaxKind::R_PAREN, PAREN_RECOVERY);
@@ -874,11 +1078,12 @@ fn trim_expr(p: &mut Parser<'_>) -> CompletedMarker {
         || p.eat(SyntaxKind::BOTH_KW);
     // Optional characters to trim
     if !p.at(SyntaxKind::FROM_KW) {
-        expr(p);
+        required_expr(p);
     }
     if p.eat(SyntaxKind::FROM_KW) {
-        expr(p);
+        required_expr(p);
     }
+    remaining_string_args(p);
     p.expect_recover(SyntaxKind::R_PAREN, PAREN_RECOVERY);
     m.complete(p, SyntaxKind::FUNC_CALL)
 }
@@ -912,13 +1117,18 @@ fn overlay_expr(p: &mut Parser<'_>) -> CompletedMarker {
     let m = p.start();
     p.bump(); // OVERLAY
     p.expect_recover(SyntaxKind::L_PAREN, PAREN_RECOVERY);
-    expr(p);
-    p.expect(SyntaxKind::PLACING_KW);
-    expr(p);
-    p.expect(SyntaxKind::FROM_KW);
-    expr(p);
-    if p.eat(SyntaxKind::FOR_KW) {
-        expr(p);
+    if !p.at(SyntaxKind::R_PAREN) {
+        required_expr(p);
+        if p.eat(SyntaxKind::PLACING_KW) {
+            required_expr(p);
+            p.expect(SyntaxKind::FROM_KW);
+            required_expr(p);
+            if p.eat(SyntaxKind::FOR_KW) {
+                required_expr(p);
+            }
+        } else {
+            remaining_string_args(p);
+        }
     }
     p.expect_recover(SyntaxKind::R_PAREN, PAREN_RECOVERY);
     m.complete(p, SyntaxKind::FUNC_CALL)
@@ -945,6 +1155,8 @@ fn array_expr(p: &mut Parser<'_>) -> CompletedMarker {
         parse_subquery_with_recovery(p);
         p.pop_context();
         p.expect_recover(SyntaxKind::R_PAREN, PAREN_RECOVERY);
+    } else {
+        p.error_with_context("expected ( or [ after ARRAY");
     }
 
     m.complete(p, SyntaxKind::ARRAY_EXPR)
@@ -1039,70 +1251,53 @@ pub(super) fn type_name(p: &mut Parser<'_>, context: &str) {
     m.complete(p, SyntaxKind::TYPE_NAME);
 }
 
-// Binding power constants
-const PREFIX_BP: u8 = 15;
-const BETWEEN_BP: u8 = 7;
-const LIKE_BP: u8 = 7;
-/// Operand binding power for prefix `NOT`: above AND (4) so it captures a full
-/// comparison, below comparison (6) so `NOT a = b` is `NOT (a = b)`.
-const NOT_BP: u8 = 5;
+// PostgreSQL precedence, from logical disjunction to unary signs.
+const NOT_BP: u8 = 6;
+const IS_BP: u8 = 8;
+const COMPARISON_BP: u8 = 10;
+const PREDICATE_BP: u8 = 12;
+const GENERIC_OP_BP: u8 = 14;
+const AT_BP: u8 = 22;
+const COLLATE_BP: u8 = 24;
+const PREFIX_BP: u8 = 26;
+
+fn require_expr_bp(p: &mut Parser<'_>, minimum: u8) {
+    if expr_bp(p, minimum).is_none() {
+        p.error("expected expression");
+    }
+}
 
 fn infix_binding_power(op: SyntaxKind) -> Option<(u8, u8)> {
-    let bp = match op {
-        // Cast (highest, left-associative handled via postfix)
-        // SyntaxKind::DOUBLE_COLON => (14, 15), // Handled in postfix
-
-        // Exponentiation: binds tighter than unary +/- (PREFIX_BP), left-associative.
-        // PostgreSQL: `-2 ^ 2` evaluates as `-(2 ^ 2)`.
-        SyntaxKind::CARET => (21, 22),
-
-        // JSONB access operators (right-associative for chaining)
-        SyntaxKind::ARROW | SyntaxKind::ARROW_TEXT => (12, 11),
-        SyntaxKind::HASH_ARROW | SyntaxKind::HASH_ARROW_TEXT => (12, 11),
-
-        // Multiplicative
-        SyntaxKind::STAR | SyntaxKind::SLASH | SyntaxKind::PERCENT => (10, 11),
-
-        // String concatenation
-        SyntaxKind::PIPE_PIPE => (10, 11),
-
-        // Additive
-        SyntaxKind::PLUS | SyntaxKind::MINUS => (8, 9),
-
-        // Bitwise and shift operators (below additive, above comparison).
-        SyntaxKind::AMP
-        | SyntaxKind::PIPE
-        | SyntaxKind::HASH
-        | SyntaxKind::SHL
-        | SyntaxKind::SHR => (7, 8),
-
-        // JSONB containment and existence
-        SyntaxKind::AT_GT | SyntaxKind::LT_AT => (6, 7),
-        SyntaxKind::QUESTION | SyntaxKind::QUESTION_PIPE | SyntaxKind::QUESTION_AMP => (6, 7),
-        SyntaxKind::HASH_MINUS => (6, 7),
-        SyntaxKind::AT_QUESTION | SyntaxKind::AT_AT => (6, 7),
-
-        // Comparison
-        SyntaxKind::EQ
-        | SyntaxKind::NE
-        | SyntaxKind::LT
-        | SyntaxKind::LE
-        | SyntaxKind::GT
-        | SyntaxKind::GE => (6, 7),
-
-        // Pattern-match operators (regex). Same level as comparison.
-        SyntaxKind::TILDE
-        | SyntaxKind::TILDE_STAR
-        | SyntaxKind::BANG_TILDE
-        | SyntaxKind::BANG_TILDE_STAR => (6, 7),
-
-        // Logical AND
-        SyntaxKind::AND_KW => (4, 5),
-
-        // Logical OR
-        SyntaxKind::OR_KW => (2, 3),
-
+    use SyntaxKind::*;
+    let left = match op {
+        CARET => 20,
+        STAR | SLASH | PERCENT => 18,
+        PLUS | MINUS => 16,
+        AMP | PIPE | HASH | SHL | SHR | PIPE_PIPE | GENERIC_OP | OPERATOR_KW | TILDE
+        | TILDE_STAR | BANG_TILDE | BANG_TILDE_STAR => GENERIC_OP_BP,
+        EQ | NE | LT | LE | GT | GE => COMPARISON_BP,
+        AND_KW => 4,
+        OR_KW => 2,
+        _ if op.is_jsonb_operator() => GENERIC_OP_BP,
         _ => return None,
     };
-    Some(bp)
+    Some((left, left + 1))
+}
+
+// Keep VALUE, OBJECT, SCALAR and KEYS contextual so they remain valid names elsewhere.
+fn json_predicate(p: &mut Parser<'_>) {
+    p.bump(); // JSON
+    if p.at(SyntaxKind::ARRAY_KW)
+        || at_ident_text(p, "value")
+        || at_ident_text(p, "object")
+        || at_ident_text(p, "scalar")
+    {
+        p.bump();
+    }
+    if p.eat(SyntaxKind::WITH_KW) || p.eat(SyntaxKind::WITHOUT_KW) {
+        p.expect(SyntaxKind::UNIQUE_KW);
+        if at_ident_text(p, "keys") {
+            p.bump();
+        }
+    }
 }

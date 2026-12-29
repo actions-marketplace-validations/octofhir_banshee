@@ -4,7 +4,6 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use banshee_hir::TextEdit;
 
 /// A unit of SQL to operate on: either a file or stdin.
 pub struct InputFile {
@@ -16,13 +15,26 @@ pub struct InputFile {
     pub text: String,
 }
 
+impl InputFile {
+    /// One-based lines and Unicode scalar columns for machine reports. Index
+    /// each input once, and skip the work entirely for files without findings.
+    pub fn positions(&self) -> impl Fn(u32) -> (usize, usize) + '_ {
+        let index = std::cell::OnceCell::new();
+        move |byte| {
+            let position = index
+                .get_or_init(|| banshee_syntax::SourceIndex::new(self.text.as_str()))
+                .position(byte as usize);
+            (position.line + 1, position.scalar_column + 1)
+        }
+    }
+}
+
 /// Collects inputs from the given paths.
 ///
 /// With no paths, or a single `-`, reads stdin. Directories are walked
 /// recursively for `*.sql` files.
 pub fn gather_inputs(paths: &[PathBuf]) -> Result<Vec<InputFile>> {
-    let use_stdin = paths.is_empty() || (paths.len() == 1 && paths[0].as_os_str() == "-");
-    if use_stdin {
+    if reads_stdin(paths) {
         let mut text = String::new();
         std::io::stdin()
             .read_to_string(&mut text)
@@ -43,6 +55,10 @@ pub fn gather_inputs(paths: &[PathBuf]) -> Result<Vec<InputFile>> {
         }
     }
     Ok(inputs)
+}
+
+pub fn reads_stdin(paths: &[PathBuf]) -> bool {
+    paths.is_empty() || (paths.len() == 1 && paths[0].as_os_str() == "-")
 }
 
 /// Drops inputs whose path matches any `exclude-paths` glob (e.g. legacy
@@ -70,13 +86,32 @@ pub fn apply_exclude_paths(inputs: Vec<InputFile>, patterns: &[String]) -> Resul
         .collect())
 }
 
-/// The directory a path lives in, for config discovery; falls back to cwd.
-pub fn discovery_anchor(paths: &[PathBuf]) -> PathBuf {
-    paths
-        .iter()
-        .find(|p| p.as_os_str() != "-")
-        .cloned()
-        .unwrap_or_else(|| PathBuf::from("."))
+/// Read the nearest SQL tooling settings before consuming stdin. A virtual
+/// filename supplies a label and a directory, never a filesystem input.
+pub fn configured_inputs(
+    cli: &super::Cli,
+    paths: &[PathBuf],
+    stdin_filename: Option<&Path>,
+) -> Result<(banshee_config::BansheeConfig, Vec<InputFile>)> {
+    let anchor = if let Some(filename) = stdin_filename {
+        if !reads_stdin(paths) {
+            anyhow::bail!("--stdin-filename requires stdin input");
+        }
+        let absolute = std::path::absolute(filename)?;
+        absolute.parent().unwrap_or(&absolute).to_path_buf()
+    } else {
+        let near = paths
+            .iter()
+            .find(|p| p.as_os_str() != "-")
+            .map_or(Path::new("."), PathBuf::as_path);
+        std::path::absolute(near)?
+    };
+    let config = cli.load_config(&anchor)?;
+    let mut inputs = gather_inputs(paths)?;
+    if let (Some(filename), [input]) = (stdin_filename, inputs.as_mut_slice()) {
+        input.label = filename.display().to_string();
+    }
+    Ok((config, inputs))
 }
 
 fn read_file(path: &Path) -> Result<InputFile> {
@@ -109,77 +144,4 @@ fn collect_sql_files(dir: &Path, out: &mut Vec<InputFile>) -> Result<()> {
         }
     }
     Ok(())
-}
-
-/// Applies a set of text edits to `source`.
-///
-/// On overlap the longer edit wins, so a structural rewrite (e.g. removing
-/// `ELSE NULL`) takes precedence over a token tweak it contains (e.g.
-/// upper-casing that `NULL`). Selected edits are applied right-to-left so
-/// earlier offsets stay valid.
-pub fn apply_edits(source: &str, mut edits: Vec<TextEdit>) -> String {
-    // Longest edit first at each start position.
-    edits.sort_by_key(|e| {
-        let start = u32::from(e.range.start());
-        let len = u32::from(e.range.end()) - start;
-        (start, std::cmp::Reverse(len))
-    });
-
-    // Greedily keep non-overlapping edits, preferring the longer one.
-    let mut selected: Vec<&TextEdit> = Vec::new();
-    let mut covered_to = 0u32;
-    for edit in &edits {
-        let start = u32::from(edit.range.start());
-        let end = u32::from(edit.range.end());
-        if start < covered_to {
-            continue; // overlaps an already-selected (longer/earlier) edit
-        }
-        selected.push(edit);
-        covered_to = end;
-    }
-
-    let mut result = source.to_string();
-    for edit in selected.into_iter().rev() {
-        let start = u32::from(edit.range.start()) as usize;
-        let end = u32::from(edit.range.end()) as usize;
-        result.replace_range(start..end, &edit.new_text);
-    }
-    result
-}
-
-/// Escapes a string as a JSON string literal (including surrounding quotes).
-pub fn json_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
-}
-
-/// Converts a byte offset into 1-based line and column numbers.
-pub fn line_col(source: &str, offset: u32) -> (usize, usize) {
-    let offset = offset as usize;
-    let mut line = 1;
-    let mut col = 1;
-    for (i, ch) in source.char_indices() {
-        if i >= offset {
-            break;
-        }
-        if ch == '\n' {
-            line += 1;
-            col = 1;
-        } else {
-            col += 1;
-        }
-    }
-    (line, col)
 }

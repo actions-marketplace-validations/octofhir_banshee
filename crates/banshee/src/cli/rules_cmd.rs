@@ -220,24 +220,25 @@ remove it or use it.",
     RuleDoc {
         code: "SF01",
         fixable: false,
-        summary: "UPDATE without WHERE affects all rows",
+        summary: "UPDATE can affect all rows",
         explanation: "\
-An UPDATE with no WHERE clause rewrites every row in the table. This is
-occasionally intended but far more often a mistake; add a WHERE clause to scope
-the change.
+An UPDATE can affect all rows if its WHERE clause is absent or always true.
+Use a predicate that scopes the change to the intended rows.
 
   risky: UPDATE patient SET active = false;
+  risky: UPDATE patient SET active = false WHERE 1 = 1;
   safe:  UPDATE patient SET active = false WHERE id = 42;",
     },
     RuleDoc {
         code: "SF02",
         fixable: false,
-        summary: "DELETE without WHERE affects all rows",
+        summary: "DELETE can affect all rows",
         explanation: "\
-A DELETE with no WHERE clause empties the table. Add a WHERE clause unless you
-truly intend to remove every row (in which case TRUNCATE is usually clearer).
+A DELETE can affect all rows if its WHERE clause is absent or always true.
+Use a predicate that scopes the change to the intended rows.
 
   risky: DELETE FROM sessions;
+  risky: DELETE FROM sessions WHERE TRUE;
   safe:  DELETE FROM sessions WHERE expires_at < now();",
     },
     RuleDoc {
@@ -465,7 +466,8 @@ backfill in batches, then set the default for new rows.
         explanation: "\
 A NOT NULL column added without a default has no value for existing rows, so the
 statement errors on any table that already has data. Provide a DEFAULT, or add
-the column nullable and set NOT NULL after backfilling.
+the column nullable and set NOT NULL after backfilling. A new table may
+already have rows after an INSERT, COPY FROM, MERGE or CREATE TABLE AS.
 
   bad:  ALTER TABLE t ADD COLUMN c int NOT NULL;
   good: ALTER TABLE t ADD COLUMN c int NOT NULL DEFAULT 0;",
@@ -476,21 +478,22 @@ the column nullable and set NOT NULL after backfilling.
         summary: "DROP COLUMN destroys data and breaks dependents",
         explanation: "\
 Dropping a column permanently deletes its data and breaks views, indexes, and
-client code that still reference it. Stage the removal: stop using the column,
-deploy, then drop it once nothing depends on it.
+client code that still reference it. Stop using the column, deploy, then
+drop it once nothing depends on it. A matching table created earlier in
+the same file is exempt unless creation was conditional.
 
   bad:  ALTER TABLE t DROP COLUMN c;",
     },
     RuleDoc {
         code: "MG06",
         fixable: false,
-        summary: "ALTER COLUMN TYPE rewrites the table under a lock",
+        summary: "ALTER COLUMN TYPE can rewrite the table under a lock",
         explanation: "\
-Changing a column's type rewrites the table under an exclusive lock and can fail
-or lose data on an incompatible conversion. Add a new column, backfill, and swap
-over instead. A provable safe widening (e.g. int -> bigint, varchar(50) -> text),
-determined from the column's type history across the whole migration set, is not
-flagged.
+An incompatible conversion can fail, discard data or require a table rewrite.
+Consider adding a new column, backfilling it and switching over. A single
+widening from a known earlier type can be exempt. An explicit USING expression,
+an array conversion or conflicting schema names require review. Even an
+exempt widening can take an exclusive lock.
 
   bad:  ALTER TABLE t ALTER COLUMN c TYPE int;     -- narrowing bigint -> int
   ok:   ALTER TABLE t ALTER COLUMN c TYPE bigint;  -- widening int -> bigint",
@@ -557,11 +560,12 @@ the start.
     RuleDoc {
         code: "MG12",
         fixable: true,
-        summary: "DROP INDEX without CONCURRENTLY locks the table",
+        summary: "DROP INDEX lock risk or unsupported concurrent drop",
         explanation: "\
-Dropping an index without CONCURRENTLY takes an exclusive lock on the table for
-the duration of the drop. Use DROP INDEX CONCURRENTLY (outside a transaction
-block).
+A regular DROP INDEX takes an ACCESS EXCLUSIVE lock on the table. PostgreSQL
+allows a concurrent drop only outside a transaction, with one index and no
+CASCADE. Check dependencies and partitioning before applying a fix. Offline
+analysis cannot tell whether an index backs a constraint or a partitioned table.
 
   bad:  DROP INDEX idx;
   good: DROP INDEX CONCURRENTLY idx;",
@@ -606,9 +610,9 @@ with awkward ownership and grants. Prefer a standard identity column.
         fixable: false,
         summary: "DROP TABLE destroys the table and its dependents",
         explanation: "\
-DROP TABLE permanently deletes the table and cascades to views, foreign keys,
-and policies that depend on it. Stage the removal behind a deploy that stops
-using the table first.
+DROP TABLE deletes the table and may require removing dependent objects.
+Stop using the table before dropping it. Only targets created unconditionally
+earlier in the same file qualify for the new-table exemption.
 
   bad:  DROP TABLE t;",
     },
@@ -637,10 +641,11 @@ do.
     RuleDoc {
         code: "MG19",
         fixable: false,
-        summary: "CREATE INDEX CONCURRENTLY cannot run inside a transaction",
+        summary: "Concurrent index builds and drops cannot run inside a transaction block",
         explanation: "\
-CREATE INDEX CONCURRENTLY is rejected by Postgres inside a transaction block.
-Move it out of the BEGIN/COMMIT so the concurrent build can run.
+PostgreSQL rejects CREATE INDEX CONCURRENTLY and DROP INDEX CONCURRENTLY
+inside an explicit transaction block. Run the command outside BEGIN/COMMIT
+and check whether the migration runner wraps it in a transaction.
 
   bad:  BEGIN; CREATE INDEX CONCURRENTLY idx ON t (a); COMMIT;
   good: CREATE INDEX CONCURRENTLY idx ON t (a);",
@@ -730,12 +735,18 @@ blocking reads and writes.
         fixable: false,
         summary: "Lock-taking migration without statement/lock timeout",
         explanation: "\
-A migration that takes a heavy lock (ALTER TABLE, CREATE INDEX) without a prior
-SET statement_timeout / SET lock_timeout can block all traffic indefinitely
-while it waits behind a long-running query. Set a lock_timeout first.
+A waiting ALTER TABLE, CREATE INDEX or explicit ACCESS EXCLUSIVE table lock
+can delay other queries. This rule flags the first such statement with no
+earlier positive lock_timeout or statement_timeout setting in the file.
+LOCK NOWAIT skips the wait. Setting a timeout afterwards or setting it to
+zero leaves the wait unbounded by that setting.
 
-  bad:  ALTER TABLE t ADD COLUMN c int;
-  good: SET lock_timeout = '5s'; ALTER TABLE t ADD COLUMN c int;",
+  bad:  ALTER TABLE t ADD COLUMN c int; SET lock_timeout = '5s';
+  good: BEGIN; SET LOCAL lock_timeout = '5s'; ALTER TABLE t ADD COLUMN c int; COMMIT;
+
+SET LOCAL lasts until the explicit transaction ends. RESET, DEFAULT and
+rollbacks can remove a setting. Banshee checks literal values and cannot
+see server defaults, dynamic values or transactions opened by a runner.",
     },
     RuleDoc {
         code: "MG28",
@@ -772,6 +783,22 @@ the parent table for the whole operation. Use DETACH PARTITION ... CONCURRENTLY
 
   bad:  ALTER TABLE t DETACH PARTITION p;
   good: ALTER TABLE t DETACH PARTITION p CONCURRENTLY;",
+    },
+    RuleDoc {
+        code: "MG31",
+        fixable: false,
+        summary: "Work may prolong an ACCESS EXCLUSIVE lock",
+        explanation: "\
+Postgres can block readers and writers until the transaction releases a
+table lock. MG31 flags queries, writes, COPY, CALL, DO, index builds and
+waiting LOCK commands after TRUNCATE, DROP TABLE, a regular DROP INDEX or
+selected ALTER TABLE actions (add or drop a column, change its type, rename). It also tracks
+LOCK TABLE with an explicit or default ACCESS EXCLUSIVE mode, including
+NOWAIT on success. It checks explicit transactions within one file.
+Move independent work outside the transaction only if atomicity permits.
+
+  bad:  BEGIN; ALTER TABLE t ADD COLUMN c int; SELECT count(*) FROM logs; COMMIT;
+  good: BEGIN; ALTER TABLE t ADD COLUMN c int; COMMIT; SELECT count(*) FROM logs;",
     },
 ];
 
@@ -835,23 +862,27 @@ pub fn run(args: &RulesArgs) -> Result<u8> {
 
     match args.format {
         RulesFormat::Json => {
-            let items: Vec<String> = selected
+            #[derive(serde::Serialize)]
+            struct Entry {
+                code: &'static str,
+                group: &'static str,
+                fixable: bool,
+                summary: &'static str,
+            }
+            let items: Vec<_> = selected
                 .iter()
-                .map(|r| {
-                    format!(
-                        "{{\"code\":\"{}\",\"group\":\"{}\",\"fixable\":{},\"summary\":\"{}\"}}",
-                        r.code,
-                        category(r.code),
-                        r.fixable,
-                        json_escape(r.summary),
-                    )
+                .map(|r| Entry {
+                    code: r.code,
+                    group: category(r.code),
+                    fixable: r.fixable,
+                    summary: r.summary,
                 })
                 .collect();
-            println!("[{}]", items.join(","));
+            println!("{}", serde_json::to_string(&items)?);
         }
         RulesFormat::Human => {
             println!(
-                "Prefixes: AL = aliasing, AM = ambiguity, ST = structure, SF = safety, JB = JSONB, CV = convention, CP = capitalisation, RF = references\n"
+                "Prefixes: AL = aliasing, AM = ambiguity, ST = structure, SF = safety, JB = JSONB, CV = convention, CP = capitalisation, RF = references, MG = migration\n"
             );
             println!("{:<6} {:<8} DESCRIPTION", "CODE", "FIXABLE");
             for r in &selected {
@@ -865,19 +896,4 @@ pub fn run(args: &RulesArgs) -> Result<u8> {
         }
     }
     Ok(exit::OK)
-}
-
-/// Minimal JSON string escaping for the summary text.
-fn json_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\t' => out.push_str("\\t"),
-            _ => out.push(c),
-        }
-    }
-    out
 }

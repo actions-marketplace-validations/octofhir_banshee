@@ -16,9 +16,13 @@ pub fn root(p: &mut Parser<'_>) {
     let m = p.start();
 
     while !p.at_end() {
+        if p.eat(SyntaxKind::SEMICOLON) {
+            continue;
+        }
         statement(p);
-        // Consume optional semicolon
-        p.eat(SyntaxKind::SEMICOLON);
+        if !p.eat(SyntaxKind::SEMICOLON) && !p.at_end() {
+            p.error("expected ';' between statements");
+        }
     }
 
     m.complete(p, SyntaxKind::SOURCE_FILE);
@@ -70,6 +74,9 @@ pub(super) fn statement(p: &mut Parser<'_>) {
         }
         SyntaxKind::TRUNCATE_KW => {
             ddl::truncate_stmt(p);
+        }
+        SyntaxKind::LOCK_KW => {
+            util::lock_stmt(p);
         }
         SyntaxKind::BEGIN_KW
         | SyntaxKind::START_KW

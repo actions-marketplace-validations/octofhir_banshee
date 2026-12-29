@@ -4,8 +4,12 @@
 //! using `PgFormatterConfig` for all formatting options.
 
 use banshee_syntax::{Parse, SyntaxKind, SyntaxNode, SyntaxToken};
+use text_size::TextRange;
 
+use crate::edits::{TextEdit, format_parsed_with};
 use crate::pg_formatter::PgFormatterConfig;
+use crate::safe::{self, Style};
+use crate::validate::FormatError;
 
 pub(crate) mod expressions;
 pub(crate) mod statements;
@@ -16,15 +20,58 @@ pub(crate) use statements::*;
 /// Formats SQL source code using pgFormatter style.
 #[must_use]
 pub fn format(source: &str, config: &PgFormatterConfig) -> String {
-    let parse = banshee_parser::parse(source);
-    format_parse(&parse, config)
+    try_format(source, config).unwrap_or_else(|_| source.to_owned())
+}
+
+/// Formats SQL or returns an error when it cannot be safely formatted.
+pub fn try_format(source: &str, config: &PgFormatterConfig) -> Result<String, FormatError> {
+    try_format_parsed(source, &banshee_parser::parse(source), config)
+}
+
+/// Formats the source text that produced `parse`.
+pub fn try_format_parsed(
+    source: &str,
+    parse: &Parse,
+    config: &PgFormatterConfig,
+) -> Result<String, FormatError> {
+    safe::format(source, parse, Style::Pg(config), |root| print(root, config))
+}
+
+/// Formats SQL with pgFormatter style and returns the edits to apply.
+#[must_use]
+pub fn format_edits(source: &str, config: &PgFormatterConfig) -> Vec<TextEdit> {
+    format_parsed_edits(source, &banshee_parser::parse(source), config, None)
+}
+
+/// Formats whole top-level statements intersecting the selection.
+#[must_use]
+pub fn format_range(source: &str, config: &PgFormatterConfig, range: TextRange) -> Vec<TextEdit> {
+    format_parsed_edits(source, &banshee_parser::parse(source), config, Some(range))
+}
+
+/// Returns edits for the parsed document or its selected statements.
+/// Supply the same source text that produced `parse`. Offsets are in bytes.
+#[must_use]
+pub fn format_parsed_edits(
+    source: &str,
+    parse: &Parse,
+    config: &PgFormatterConfig,
+    selection: Option<TextRange>,
+) -> Vec<TextEdit> {
+    format_parsed_with(source, parse, selection, Style::Pg(config), |root| {
+        print(root, config)
+    })
 }
 
 /// Formats a parsed SQL tree using pgFormatter style.
 pub fn format_parse(parse: &Parse, config: &PgFormatterConfig) -> String {
+    let source = safe::source_text(&parse.syntax());
+    try_format_parsed(&source, parse, config).unwrap_or(source)
+}
+
+fn print(root: &SyntaxNode, config: &PgFormatterConfig) -> String {
     let mut printer = PgPrinter::new(config.clone());
-    let root = parse.syntax();
-    format_node(&root, &mut printer);
+    format_node(root, &mut printer);
     printer.finish()
 }
 
@@ -132,6 +179,14 @@ impl PgPrinter {
                 self.at_line_start = false;
             }
         }
+    }
+
+    /// Indents the start of a token and copies its contents byte for byte.
+    pub(crate) fn write_verbatim(&mut self, text: &str) {
+        if self.at_line_start {
+            self.write_indent();
+        }
+        self.write_raw(text);
     }
 
     /// Writes a newline.
@@ -256,19 +311,19 @@ pub(crate) fn format_node(node: &SyntaxNode, printer: &mut PgPrinter) {
 pub(crate) fn format_source_file(node: &SyntaxNode, printer: &mut PgPrinter) {
     let mut first_stmt = true;
 
-    for child in node.children() {
-        if child.kind() == SyntaxKind::WHITESPACE || child.kind() == SyntaxKind::NEWLINE {
-            continue;
+    for element in node.children_with_tokens() {
+        match element {
+            cstree::util::NodeOrToken::Node(child) => {
+                if !first_stmt && !printer.config.no_grouping {
+                    printer.ensure_blank_line();
+                } else if !first_stmt {
+                    printer.ensure_newline();
+                }
+                format_node(child, printer);
+                first_stmt = false;
+            }
+            cstree::util::NodeOrToken::Token(token) => format_token(token, printer),
         }
-
-        if !first_stmt && !printer.config.no_grouping {
-            printer.ensure_blank_line();
-        } else if !first_stmt {
-            printer.ensure_newline();
-        }
-
-        format_node(child, printer);
-        first_stmt = false;
     }
 
     printer.ensure_newline();
@@ -299,7 +354,13 @@ pub(crate) fn format_token(token: &SyntaxToken, printer: &mut PgPrinter) {
         }
         SyntaxKind::LINE_COMMENT | SyntaxKind::BLOCK_COMMENT => {
             if !printer.should_remove_comments() {
-                printer.write(text);
+                if kind == SyntaxKind::LINE_COMMENT && printer.column > 0 {
+                    printer.space();
+                }
+                printer.write_verbatim(text);
+                if kind == SyntaxKind::LINE_COMMENT {
+                    printer.newline();
+                }
             }
         }
         k if k.is_keyword() => {
@@ -315,7 +376,7 @@ pub(crate) fn format_token(token: &SyntaxToken, printer: &mut PgPrinter) {
             printer.write_identifier(text);
         }
         SyntaxKind::QUOTED_IDENT => {
-            printer.write(text);
+            printer.write_verbatim(text);
         }
         SyntaxKind::INTEGER
         | SyntaxKind::FLOAT
@@ -324,7 +385,7 @@ pub(crate) fn format_token(token: &SyntaxToken, printer: &mut PgPrinter) {
         | SyntaxKind::BIT_STRING
         | SyntaxKind::HEX_STRING
         | SyntaxKind::PARAM => {
-            printer.write(text);
+            printer.write_verbatim(text);
         }
         SyntaxKind::SEMICOLON => {
             printer.write(";");
@@ -365,7 +426,8 @@ pub(crate) fn format_token(token: &SyntaxToken, printer: &mut PgPrinter) {
         | SyntaxKind::SLASH
         | SyntaxKind::PERCENT
         | SyntaxKind::CARET
-        | SyntaxKind::PIPE_PIPE => {
+        | SyntaxKind::PIPE_PIPE
+        | SyntaxKind::GENERIC_OP => {
             printer.write_operator(text);
         }
         SyntaxKind::ARROW | SyntaxKind::ARROW_TEXT => {
@@ -476,11 +538,7 @@ mod tests {
         let sql = "SELECT COUNT(*) FROM users";
         let config = PgFormatterConfig::default().with_function_case(CaseOption::Lower);
         let formatted = format(sql, &config);
-        eprintln!("Formatted output: {:?}", formatted);
-        // COUNT is a reserved keyword in SQL, so it won't be transformed by function_case
-        // Instead, it follows keyword_case. For user-defined functions like my_func(),
-        // function_case would apply.
-        assert!(formatted.contains("COUNT") || formatted.contains("count"));
+        assert!(formatted.contains("count(*)"), "{formatted}");
     }
 
     #[test]

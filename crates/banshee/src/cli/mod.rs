@@ -12,6 +12,7 @@ mod format_cmd;
 mod init_cmd;
 mod io;
 mod lint_cmd;
+mod lsp_cmd;
 mod parse_cmd;
 mod render;
 mod rules_cmd;
@@ -52,6 +53,10 @@ pub struct Cli {
     #[arg(long, global = true, value_name = "FILE")]
     config: Option<PathBuf>,
 
+    /// Never connect to PostgreSQL. Use a matching local schema cache if present.
+    #[arg(long, global = true)]
+    offline: bool,
+
     /// Disable colored output (also honored via the NO_COLOR env var).
     #[arg(long, global = true)]
     no_color: bool,
@@ -85,7 +90,7 @@ enum Command {
     Init(init_cmd::InitArgs),
     /// Explain a lint rule in detail.
     Explain(explain_cmd::ExplainArgs),
-    /// Print completion items at a byte offset (debug helper).
+    /// Suggest completions at a UTF-8 byte offset.
     Complete(complete_cmd::CompleteArgs),
     /// Run the language server over stdio.
     Lsp,
@@ -96,7 +101,7 @@ enum Command {
 pub enum ReportFormat {
     /// Colored, human-readable output.
     Human,
-    /// One JSON object per run.
+    /// One JSON object per input file, one per line.
     Json,
     /// GitHub Actions workflow annotations.
     Github,
@@ -118,7 +123,7 @@ impl Cli {
             Command::Init(args) => init_cmd::run(args),
             Command::Explain(args) => explain_cmd::run(args),
             Command::Complete(args) => complete_cmd::run(args, &cli),
-            Command::Lsp => run_lsp(&cli),
+            Command::Lsp => lsp_cmd::run(&cli),
         };
         match result {
             Ok(code) => ExitCode::from(code),
@@ -139,11 +144,4 @@ impl Cli {
             None => Ok(BansheeConfig::discover(near)?),
         }
     }
-}
-
-fn run_lsp(cli: &Cli) -> anyhow::Result<u8> {
-    let config = cli.load_config(&PathBuf::from("."))?;
-    let schema = schema::resolve(&config)?;
-    banshee_lsp::run_stdio(config, schema)?;
-    Ok(exit::OK)
 }

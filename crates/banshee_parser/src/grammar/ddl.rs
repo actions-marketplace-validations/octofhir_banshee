@@ -115,9 +115,40 @@ fn create_function_stmt(p: &mut Parser<'_>) {
     if p.at(SyntaxKind::L_PAREN) {
         consume_balanced_parens(p); // argument list
     }
-    // RETURNS …, body ($$ … $$ is a single token), LANGUAGE …, options.
-    consume_until_semi(p);
+    // RETURNS, LANGUAGE and other options, including quoted bodies.
+    while !p.at_end() && !p.at(SyntaxKind::SEMICOLON) {
+        if p.at(SyntaxKind::BEGIN_KW) && p.nth_text(1).eq_ignore_ascii_case("atomic") {
+            sql_routine_body(p);
+            break;
+        } else if p.at(SyntaxKind::L_PAREN) {
+            consume_balanced_parens(p);
+        } else {
+            p.bump_any();
+        }
+    }
     m.complete(p, SyntaxKind::CREATE_FUNCTION_STMT);
+}
+
+fn sql_routine_body(p: &mut Parser<'_>) {
+    let body = p.start();
+    p.bump(); // BEGIN
+    p.bump(); // ATOMIC
+    while !p.at_end() && !p.at(SyntaxKind::END_KW) {
+        if p.eat(SyntaxKind::SEMICOLON) {
+            continue;
+        }
+        if super::select::at_ident_text(p, "return") {
+            p.bump();
+            if super::expressions::expr(p).is_none() {
+                p.error("expected expression after RETURN");
+            }
+        } else {
+            super::statement(p);
+        }
+        p.expect(SyntaxKind::SEMICOLON);
+    }
+    p.expect(SyntaxKind::END_KW);
+    body.complete(p, SyntaxKind::SQL_ROUTINE_BODY);
 }
 
 fn create_trigger_stmt(p: &mut Parser<'_>) {
@@ -786,11 +817,14 @@ fn skip_unsupported(p: &mut Parser<'_>, msg: String) {
     m.complete(p, SyntaxKind::ERROR);
 }
 
-/// Schema-qualified relation name → TABLE_REF.
-fn relation_name(p: &mut Parser<'_>) {
+/// Qualified relation name ([catalog.]schema.table or just table) → TABLE_REF.
+pub(super) fn relation_name(p: &mut Parser<'_>) {
     let m = p.start();
     expect_ident(p, DDL_RECOVERY);
-    if p.eat(SyntaxKind::DOT) {
+    for _ in 0..2 {
+        if !p.eat(SyntaxKind::DOT) {
+            break;
+        }
         expect_ident(p, DDL_RECOVERY);
     }
     m.complete(p, SyntaxKind::TABLE_REF);

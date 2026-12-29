@@ -41,9 +41,7 @@ macro_rules! ast_node {
 
 /// The first identifier token (plain or quoted) directly under `node`.
 fn first_ident(node: &SyntaxNode) -> Option<SyntaxToken> {
-    support::tokens(node, SyntaxKind::IDENT)
-        .next()
-        .or_else(|| support::tokens(node, SyntaxKind::QUOTED_IDENT).next())
+    support::identifiers(node).next()
 }
 
 /// Whether `node` has a direct child token of `kind`.
@@ -612,7 +610,7 @@ ast_node! {
 // ===========================================================================
 
 ast_node! {
-    /// A transaction-control statement (`BEGIN`, `COMMIT`, `ROLLBACK`, …).
+    /// Transaction control or a transaction-scoped table lock (`BEGIN`, `COMMIT`, `LOCK`, …).
     TransactionStmt => TRANSACTION_STMT
 }
 
@@ -659,6 +657,19 @@ ast_node! {
 ast_node! {
     /// A `COPY` statement.
     CopyStmt => COPY_STMT
+}
+
+impl CopyStmt {
+    /// Target of `COPY table [(columns)] FROM …`. Query exports have no target.
+    pub fn import_table(&self) -> Option<TableName> {
+        let table = support::child(&self.0)?;
+        let direction = self
+            .0
+            .children_with_tokens()
+            .filter_map(|e| e.into_token())
+            .find(|token| matches!(token.kind(), SyntaxKind::FROM_KW | SyntaxKind::TO_KW))?;
+        (direction.kind() == SyntaxKind::FROM_KW).then_some(table)
+    }
 }
 
 ast_node! {

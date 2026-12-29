@@ -2,17 +2,22 @@
 
 use std::path::PathBuf;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use clap::Args;
 use rayon::prelude::*;
 
-use super::io::{self, gather_inputs};
+use super::io;
 use super::{Cli, exit};
 
 #[derive(Args, Debug)]
 pub struct FormatArgs {
-    /// Files or directories to format. Use `-` or omit to read stdin.
+    /// One file for stdout, or files and directories with --write or --check.
+    /// Use `-` or omit to read stdin.
     paths: Vec<PathBuf>,
+
+    /// Use this file's location for config discovery and diagnostics with stdin.
+    #[arg(long, value_name = "PATH", conflicts_with = "write")]
+    stdin_filename: Option<PathBuf>,
 
     /// Rewrite files in place instead of printing to stdout.
     #[arg(long, conflicts_with = "check")]
@@ -28,11 +33,25 @@ pub struct FormatArgs {
 }
 
 pub fn run(args: &FormatArgs, cli: &Cli) -> Result<u8> {
-    let config = cli.load_config(&io::discovery_anchor(&args.paths))?;
-    let inputs = gather_inputs(&args.paths)?;
+    let reads_stdin = io::reads_stdin(&args.paths);
+    if args.write && reads_stdin {
+        bail!("--write requires file inputs, not stdin");
+    }
+    let (config, inputs) = io::configured_inputs(cli, &args.paths, args.stdin_filename.as_deref())?;
+    if !args.write && !args.check && inputs.len() > 1 {
+        bail!("stdout formatting requires one input. Use --write or --check for multiple files");
+    }
 
-    // Format every input in parallel; results stay aligned with `inputs`.
-    let formatted: Vec<String> = inputs.par_iter().map(|i| config.format(&i.text)).collect();
+    // Check every input before printing output or changing any file.
+    let candidates: Vec<_> = inputs
+        .par_iter()
+        .map(|i| config.try_format(&i.text))
+        .collect();
+    let formatted = inputs
+        .iter()
+        .zip(candidates)
+        .map(|(input, result)| result.with_context(|| format!("cannot format {}", input.label)))
+        .collect::<Result<Vec<_>>>()?;
 
     let mut unformatted = 0usize;
     for (input, formatted) in inputs.iter().zip(&formatted) {
@@ -46,10 +65,7 @@ pub fn run(args: &FormatArgs, cli: &Cli) -> Result<u8> {
             continue;
         }
 
-        if args.write {
-            let Some(path) = &input.path else {
-                bail!("--write requires file inputs, not stdin");
-            };
+        if let Some(path) = input.path.as_ref().filter(|_| args.write) {
             if *formatted != input.text {
                 std::fs::write(path, formatted)?;
             }

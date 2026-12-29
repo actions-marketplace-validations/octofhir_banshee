@@ -21,6 +21,59 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Format
         run: cargo fmt --all -- --check
+      - name: Parser-only library
+        run: |
+          cargo check --locked -p banshee --lib --no-default-features
+          cargo test --locked -p banshee --doc --no-default-features
+          python3 - <<'PY'
+          import re
+          import subprocess
+          graph = subprocess.check_output([
+              "cargo", "tree", "--locked", "-p", "banshee",
+              "--no-default-features", "--edges", "normal,build",
+              "--prefix", "none", "--format", "{p}",
+          ], text=True)
+          forbidden = re.findall(
+              r"^(?:banshee_(?:hir|completion|format|config|templater|schema|lsp)|clap|annotate-snippets|rayon|globset|tokio|sqlx|reqwest|hyper|ureq|async-std|smol) v.*",
+              graph, re.M,
+          )
+          if forbidden:
+              raise SystemExit("Unexpected parser dependencies: " + ", ".join(forbidden))
+          PY
+      - name: Embedded SQL libraries
+        run: |
+          python3 - <<'PYTHON'
+          import subprocess
+          def dependencies(*roots, edges="normal"):
+              graph = subprocess.check_output([
+                  "cargo", "tree", "--locked", "--edges", edges,
+                  "--prefix", "none", "--format", "{p}",
+                  *(arg for root in roots for arg in ("-p", root)),
+              ], text=True)
+              return {line.split()[0] for line in graph.splitlines() if line.strip()}
+
+          completion = dependencies("banshee_completion", edges="normal,build")
+          unexpected = completion & {"banshee_hir", "serde", "serde_json"}
+          if unexpected:
+              raise SystemExit("Unexpected standalone completion dependencies: " + ", ".join(sorted(unexpected)))
+          # Examples can depend on dev tools. Check the actual host in isolation.
+          host = dependencies("banshee-embedded", edges="normal,build,dev")
+          unexpected = host & {"banshee_config", "banshee_templater", "serde", "serde_json"}
+          if unexpected:
+              raise SystemExit("Unexpected host dependencies: " + ", ".join(sorted(unexpected)))
+          packages = completion | host | dependencies(
+              "banshee_parser", "banshee_syntax", "banshee_hir", "banshee_format",
+              "banshee_config", "banshee_templater",
+          )
+          forbidden = packages & {
+              "banshee", "banshee_lsp", "banshee_schema", "clap", "tokio", "sqlx",
+              "reqwest", "hyper", "ureq", "async-std", "smol", "rayon",
+          }
+          if forbidden:
+              raise SystemExit("Unexpected embedded dependencies: " + ", ".join(sorted(forbidden)))
+          PYTHON
+          cargo test --locked -p banshee_completion --no-default-features --test jsonb_scope --test projected_columns
+          cargo test --locked -p banshee-embedded --example embedded_server
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Test

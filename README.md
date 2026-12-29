@@ -1,10 +1,15 @@
-# banshee
+<p align="center"><img src=".github/banner.png" alt="octo/banshee — PostgreSQL SQL, parsed, formatted, linted" width="100%"></p>
 
-[![CI](https://github.com/octofhir/banshee/actions/workflows/ci.yml/badge.svg)](https://github.com/octofhir/banshee/actions/workflows/ci.yml)
+<p align="center"><b>A PostgreSQL SQL parser, formatter, linter, and language server, written in Rust.</b></p>
 
-A PostgreSQL SQL parser, formatter, linter, and language server, written in Rust.
+<p align="center">
+  <a href="https://github.com/octofhir/banshee/actions/workflows/ci.yml"><img src="https://github.com/octofhir/banshee/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="https://crates.io/crates/banshee"><img src="https://img.shields.io/crates/v/banshee.svg" alt="crates.io"></a>
+  <a href="https://docs.rs/banshee"><img src="https://docs.rs/banshee/badge.svg" alt="docs.rs"></a>
+  <a href="#license"><img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg" alt="License: MIT OR Apache-2.0"></a>
+</p>
 
-📖 **[Docs](https://octofhir.github.io/banshee/)** · **[Rule reference](https://octofhir.github.io/banshee/rules/)**
+📖 **[Docs](https://octofhir.github.io/banshee/)** · **[Rule reference](https://octofhir.github.io/banshee/rules/)** · **[Embed in Rust](#embed-sql-in-a-rust-server)** · **[Offline review](docs/src/content/docs/guides/offline-review.md)**
 
 banshee builds a **lossless concrete syntax tree** with error recovery, so it keeps
 working on incomplete or invalid SQL — the use case editors actually need. On
@@ -17,27 +22,17 @@ layer; the grammar, JSONB/JSONPath support, and lint rules target Postgres.
 
 ## Why banshee
 
-- **One binary, three jobs.** Format, lint (with autofixes), and an LSP — not a
-  formatter *or* a linter you wire together.
-- **Keeps working on broken SQL.** A lossless, error-recovering CST means
-  editors get diagnostics on half-typed statements, not a hard parse failure.
-- **Correct by construction.** Every statement is cross-checked against
-  PostgreSQL's own parser (`libpg_query`) in a differential test.
-- **Postgres-native.** JSONB/JSONPath, plus a squawk-class migration-safety
-  pack (MG01–MG30) that generic SQL tools don't have, with a
-  `lint --breaking` gate for backward-incompatible changes.
-- **Fast.** Compiled Rust, no Python or Perl runtime to spin up per file:
-
-  | formatter (400-stmt, 60 KB Postgres file) | median | vs banshee |
-  |-------------------------------------------|--------|------------|
-  | **banshee**                               | ~11 ms | 1×         |
-  | sqlfluff 4.2 (`format --dialect postgres`)| ~257 ms| ~24× slower |
-  | pgFormatter 5.10 (`pg_format`)            | ~1170 ms| ~105× slower |
-
-  Linting shows the same gap (~9 ms vs sqlfluff's ~250 ms). Measured on Apple
-  Silicon, median of 20 runs including process startup; reproduce with
-  [`scripts/bench.sh`](scripts/bench.sh). Numbers vary by machine and corpus,
-  but the order of magnitude is the point.
+- **Embedded Rust libraries.** Run completion, diagnostics and formatting
+  inside a server using an application catalog and custom lint rules.
+- **One binary.** Format, lint, preview fixes, complete queries and start
+  the language server.
+- **Keeps working on broken SQL.** The parser recovers partial statements
+  so editors can show diagnostics as you type.
+- **PostgreSQL regression tests.** Parser tests compare acceptance on a SQL
+  corpus. Formatter tests compare PostgreSQL parse trees before and after
+  formatting a regression corpus with all three presets.
+- **Migration review.** Check locks and destructive changes with MG01–MG31.
+  Use `lint --breaking` in CI to fail only on backward-incompatible changes.
 
 ## Install
 
@@ -68,19 +63,39 @@ leave it off and the binary stays async-free, using a cached schema if present.
 
 ## CLI
 
+[Offline SQL review for coding agents](docs/src/content/docs/guides/offline-review.md)
+shows how to identify fixes that need review, trace a lock warning to the SQL
+that took the lock and complete unfinished queries without a database.
+
 ```
 banshee format [--write|--check] [files…|-]
 banshee lint   [--format human|json|github|sarif] [--statistics] [--breaking] [files…|-]
-banshee fix    [--diff] [files…|-]
+banshee fix    [--diff] [--unsafe-fixes] [files…|-]
 banshee parse  [--format tree|json] [files…|-]
+banshee complete --offset BYTE [--limit N] [--format human|json] [file|-]
 banshee rules [--format human|json] [--group <category|prefix>]   # list lint rules
 banshee explain <CODE>        # detailed rule description with examples
+banshee schema refresh|show|clear|where   # manage the .banshee/ schema cache
 banshee init                  # scaffold a banshee.toml
 banshee lsp                   # language server over stdio
 ```
 
 Inputs are files, directories (walked for `*.sql`), or stdin (`-`). Exit codes:
 `0` clean, `1` findings / unformatted, `2` error.
+
+Use `banshee --offline lint --format json -` to review SQL without connecting
+to PostgreSQL, including with a database-enabled binary. The same global flag
+works with `complete`, `fix` and `lsp`. A local cache matching the configured
+connection and schema may be used even after expiry.
+
+For unsaved SQL, `--stdin-filename app/draft.sql` tells `lint`, `fix`, `format`
+and `complete` where to discover configuration. The path labels diagnostics
+and stays untouched. Pipe SQL to stdin and read fixes from stdout.
+
+`format` prints one input to stdout. Use `--write` or `--check` for multiple
+files. The formatter checks that output preserves SQL tokens and significant
+whitespace. If it cannot safely format an input, it reports the file and exits
+with code `2` before writing any formatted SQL.
 
 ```sh
 echo "select id,name from users where active=true" | banshee format -
@@ -104,6 +119,50 @@ errors — every other finding stays advisory. One run reports everything and
 blocks on breaking changes. Skip legacy files with `exclude-paths` in
 `banshee.toml`. See the
 [backward-compatible migrations guide](https://octofhir.github.io/banshee/guides/backward-compatible-migrations/).
+
+## Embedding the parser
+
+Use the library without the command-line, formatter, completion or language-server dependencies:
+
+```toml
+[dependencies]
+banshee = { version = "0.2.11", default-features = false }
+```
+
+```rust
+let parsed = banshee::parser::parse("SELECT id FROM users");
+assert!(parsed.errors().is_empty());
+```
+
+The facade exports the CST types, lexer and parser. Add the `banshee_format`,
+`banshee_hir` or `banshee_completion` engine crates when you need their APIs.
+The default `cli` feature supplies the command-line tools; `db` includes it and
+adds live PostgreSQL introspection.
+
+## Embed SQL in a Rust server
+
+Run the [embedded console example](examples/embedded/main.rs) from a checkout.
+
+```sh
+cargo run --locked -p banshee-embedded --example embedded_server
+```
+
+The example places a cursor after `fa` in `p.resource->'name'->0->>'fa'`. It
+uses an in-memory catalog to suggest `family`, reports a built-in alias warning
+and a custom console hint about `LIMIT`, then produces formatting edits. It
+shares the document's parsed tree between all three requests. No SQL executes.
+
+The [example manifest](examples/embedded/Cargo.toml) uses five engine crates.
+CI tests the example in isolation and checks its dependency tree for the CLI,
+LSP, database client, HTTP libraries and async runtimes.
+
+```sh
+cargo test --locked -p banshee-embedded --example embedded_server
+cargo tree --locked -p banshee-embedded --edges normal,build,dev
+```
+
+See the [crate guide](docs/src/content/docs/reference/library.md) for cursor
+conversion, JSONPath completion and linting a batch of migrations.
 
 ## Configuration
 
@@ -187,20 +246,20 @@ and `pgformatter`. `style` selects the engine; shared knobs map across both.
 | MG03 | —       | `ADD COLUMN` with a volatile `DEFAULT` rewrites the table |
 | MG04 | —       | `ADD COLUMN NOT NULL` without a `DEFAULT` fails on a non-empty table |
 | MG05 | —       | `DROP COLUMN` destroys data and breaks dependents |
-| MG06 | —       | `ALTER COLUMN … TYPE` rewrites the table under a lock |
+| MG06 | —       | `ALTER COLUMN … TYPE` can rewrite the table under a lock |
 | MG07 | —       | `RENAME` breaks code that refers to the old name |
 | MG08 | —       | `TRUNCATE … CASCADE` empties dependent tables too |
 | MG09 | yes     | Prefer `text` to `char(n)`/`varchar(n)` |
 | MG10 | yes     | Prefer `timestamptz` to `timestamp` |
 | MG11 | —       | Prefer `bigint` over a narrower integer for a primary key |
-| MG12 | yes     | `DROP INDEX` without `CONCURRENTLY` locks the table |
+| MG12 | yes     | `DROP INDEX` lock risk or unsupported concurrent drop (fix requires one target and no `CASCADE`) |
 | MG13 | —       | `ADD PRIMARY KEY`/`UNIQUE` builds its index under a lock |
 | MG14 | —       | `ALTER COLUMN … SET NOT NULL` scans the table under a lock |
 | MG15 | —       | Prefer `GENERATED … AS IDENTITY` over `serial` |
 | MG16 | —       | `DROP TABLE` destroys the table and its dependents |
 | MG17 | —       | `ALTER COLUMN … DROP NOT NULL` lets nulls into the column |
 | MG18 | —       | `DROP DATABASE` destroys the whole database |
-| MG19 | —       | `CREATE INDEX CONCURRENTLY` cannot run inside a transaction |
+| MG19 | —       | Concurrent index builds and drops cannot run inside a transaction block |
 | MG20 | —       | Transaction opened but never committed or rolled back |
 | MG21 | —       | `BEGIN`/`START` issued inside an open transaction |
 | MG22 | —       | `CREATE`/`DROP` without `IF [NOT] EXISTS` is not idempotent |
@@ -212,14 +271,16 @@ and `pgformatter`. `style` selects the engine; shared knobs map across both.
 | MG28 | —       | `CREATE DOMAIN` with a constraint validates under a lock |
 | MG29 | —       | `ALTER DOMAIN ADD CONSTRAINT` validates under a lock |
 | MG30 | —       | `DETACH PARTITION` without `CONCURRENTLY` locks the parent |
+| MG31 | —       | Work after DDL or `LOCK TABLE` may prolong an `ACCESS EXCLUSIVE` lock in an explicit transaction |
 
 Prefixes: `AL` aliasing, `AM` ambiguity, `ST` structure, `SF` safety, `JB`
 JSONB, `CV` convention, `CP` capitalisation, `RF` references, `MG` migration
 safety.
 
-`banshee fix` applies every available autofix; `banshee explain <CODE>` prints the
-rationale and a before/after example. Reference checks (RF\*) only run when a
-schema is available, so they never produce false positives offline.
+`banshee fix` applies capitalization fixes by default. Add `--unsafe-fixes`
+to include rewrites that can change SQL behavior and use `--diff` to preview.
+`banshee explain <CODE>` prints the rationale and a before/after example.
+Reference checks (RF\*) require a schema.
 
 ### Suppressing diagnostics inline
 
@@ -244,18 +305,17 @@ code in that family; a full code (`AM04`) matches only itself.
 ## Templating
 
 Application SQL often contains parameter placeholders that are not valid
-PostgreSQL on their own (`:name`, `?`, `%(name)s`). Enable the templater to
-substitute them before parsing so the statement still lints; findings map back
-to the original text and the placeholders survive `banshee fix` untouched.
+PostgreSQL on their own (`:name`, `?`, `%(name)s`). Enable the templater for
+analysis in the CLI and language server. Findings and editor highlights use
+the original text, and fixes that overlap a placeholder are skipped.
 
 ```toml
 [templater]
 style = "colon"        # colon (:name / :1) | question-mark (?) | percent (%s, %(name)s)
 ```
 
-Native Postgres parameters (`$1`, `$name`) are already valid and are never
-touched, and placeholders inside strings, dollar-quotes and comments are left
-alone. See [`examples/templater.sql`](examples/templater.sql).
+PostgreSQL positional parameters such as `$1`, along with quoted identifiers,
+string literals and comments, are preserved. See [`examples/templater.sql`](examples/templater.sql).
 
 ## Schema-aware features
 
@@ -302,9 +362,11 @@ findings shown inline on the PR (`github` format by default):
 ```yaml
 - uses: octofhir/banshee@v0.2.2
   with:
-    command: lint        # or: format
+    command: lint
     args: migrations/
 ```
+
+The Action's `format` command runs `banshee format --check`.
 
 For code scanning, emit SARIF and upload it; the Action writes the file for you:
 
@@ -329,7 +391,7 @@ The workspace is split into focused crates:
 |-------|---------|
 | `banshee_lexer` | Tokenizer |
 | `banshee_parser` | Recovering parser → lossless CST |
-| `banshee_syntax` | Syntax kinds, AST, `Parse` container |
+| `banshee_syntax` | Syntax kinds, AST, `Parse`, byte and UTF-16 positions |
 | `banshee_hir` | Name resolution, scopes, lint rules |
 | `banshee_completion` | Completion engine and provider traits |
 | `banshee_format` | Formatter (two engines) and edit diffing |
@@ -346,12 +408,18 @@ let formatted = banshee_format::format_sqlstyle("select id,name from users");
 println!("{formatted}");
 ```
 
+For editor integrations, `banshee::SourceIndex` maps SQL byte offsets to
+zero-based lines, Unicode scalar columns and UTF-16 columns. The
+[API example](docs/src/content/docs/reference/library.md#map-offsets-in-an-editor-or-server)
+also works with `banshee_syntax` alone.
+
 Runnable examples:
 
 ```sh
 cargo run -p banshee --example parse_and_format
 cargo run -p banshee --example completion
 cargo run -p banshee --example custom_provider
+cargo run -p banshee --example server_integration
 ```
 
 ## Development
@@ -360,7 +428,13 @@ cargo run -p banshee --example custom_provider
 just test          # cargo test --all
 just check         # fmt + clippy + test
 just demo-db       # spin up Postgres, introspect, lint a sample (needs Docker)
+cargo bench -p banshee --bench lint
+cargo bench -p banshee --bench complete -- complete_cached_document
 ```
+
+Both benchmarks reuse an existing parse. The migration benchmark varies the
+number of index builds and drops in a single transaction. The completion
+benchmark moves the same query between the start, middle and end of a document.
 
 `just demo-db` brings up a seeded Postgres via `docker-compose.yml`, introspects
 it (writing `.banshee/schema-cache.json`), and runs schema-aware lint plus JSONB
@@ -387,4 +461,11 @@ incompatibly within a minor version.
 
 ## License
 
-MIT
+Licensed under either of
+
+- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE) or <http://www.apache.org/licenses/LICENSE-2.0>)
+- MIT license ([LICENSE-MIT](LICENSE-MIT) or <http://opensource.org/licenses/MIT>)
+
+at your option.
+
+Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in this project by you, as defined in the Apache-2.0 license, shall be dual licensed as above, without any additional terms or conditions.
